@@ -163,13 +163,40 @@ struct PendingEvent {
     message: String,
 }
 
+enum WriterMsg {
+    Event(PendingEvent),
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
 /// `tracing` Layer that mirrors INFO+ events into the event pipeline:
 /// layer → mpsc → single writer task → SQLite insert (assigns the id)
 /// → in-process broadcast. The broadcast is the PRIMARY live channel
 /// (SSE and the peer event stream read it); SQLite is a subscriber
 /// that provides durability and backlog replay — never a bus to poll.
 pub struct SqliteLogLayer {
-    tx: tokio::sync::mpsc::Sender<PendingEvent>,
+    tx: tokio::sync::mpsc::Sender<WriterMsg>,
+}
+
+/// Waits for the writer to store every event queued before the call.
+/// A short-lived process needs this before it exits: the layer only
+/// queues, and a runtime dropped with the queue unflushed loses the
+/// events, the last ones before exit being the ones that matter.
+#[derive(Clone)]
+pub struct LogFlush {
+    tx: tokio::sync::mpsc::Sender<WriterMsg>,
+}
+
+impl LogFlush {
+    /// Returns false if the writer did not get through the queue within
+    /// `bound`; a wedged database must not hold the process open.
+    pub async fn flush(&self, bound: std::time::Duration) -> bool {
+        let (ack, done) = tokio::sync::oneshot::channel();
+        let flushed = async {
+            self.tx.send(WriterMsg::Flush(ack)).await.ok()?;
+            done.await.ok()
+        };
+        matches!(tokio::time::timeout(bound, flushed).await, Ok(Some(())))
+    }
 }
 
 impl SqliteLogLayer {
@@ -182,9 +209,16 @@ impl SqliteLogLayer {
         pool: Arc<SqlitePool>,
         events_tx: tokio::sync::broadcast::Sender<arctern_api::LogEvent>,
     ) -> (Self, tokio::task::JoinHandle<()>) {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<PendingEvent>(1024);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<WriterMsg>(1024);
         let writer = tokio::spawn(async move {
-            while let Some(ev) = rx.recv().await {
+            while let Some(msg) = rx.recv().await {
+                let ev = match msg {
+                    WriterMsg::Event(ev) => ev,
+                    WriterMsg::Flush(ack) => {
+                        let _ = ack.send(());
+                        continue;
+                    }
+                };
                 match insert(
                     pool.as_ref(),
                     ev.timestamp,
@@ -209,6 +243,12 @@ impl SqliteLogLayer {
             }
         });
         (Self { tx }, writer)
+    }
+
+    pub fn flusher(&self) -> LogFlush {
+        LogFlush {
+            tx: self.tx.clone(),
+        }
     }
 
     /// Per-layer filter that gates this layer alone: INFO and above,
@@ -248,12 +288,12 @@ where
         // full queue (1024 pending inserts) means SQLite is wedged and
         // dropping the mirror copy is the right failure mode — stderr
         // still carries the event via the fmt layer.
-        if let Err(e) = self.tx.try_send(PendingEvent {
+        if let Err(e) = self.tx.try_send(WriterMsg::Event(PendingEvent {
             timestamp,
             level,
             job_name,
             message,
-        }) {
+        })) {
             eprintln!("SqliteLogLayer: event queue full/closed; dropping: {e}");
         }
     }
@@ -395,5 +435,80 @@ mod tests {
         let live = events_rx.try_recv().expect("event on the bus");
         assert_eq!(live.id as i64, rows[0].id);
         assert_eq!(live.message, "cycle ok");
+    }
+
+    fn temp_state_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "arctern-log-flush-{name}-{}-{}",
+            std::process::id(),
+            getrandom::u64().expect("random suffix")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // The dispatch process exits right after refusing a connection. The
+    // layer only queues, so the refusal never reached SQLite and a key
+    // probing the ACL left no trace in the receiver's event log.
+    #[tokio::test]
+    async fn flush_stores_an_event_emitted_just_before_it() {
+        use tracing_subscriber::Layer as _;
+        let dir = temp_state_dir("stores");
+        let pool = Arc::new(crate::state::open(&dir).await.unwrap());
+        let (events_tx, _) = tokio::sync::broadcast::channel(16);
+        let (layer, writer) = SqliteLogLayer::with_writer(pool.clone(), events_tx);
+        let flush = layer.flusher();
+        let subscriber = Registry::default().with(layer.with_filter(SqliteLogLayer::filter()));
+        let guard = subscriber.set_default();
+
+        tracing::warn!(identity = "intruder", "stdinserver-dispatch refused");
+        assert!(flush.flush(std::time::Duration::from_secs(2)).await);
+        // What the process exit does to anything still queued.
+        writer.abort();
+        drop(guard);
+
+        let rows = since(pool.as_ref(), 0, 100).await.unwrap();
+        assert_eq!(rows.len(), 1, "the refusal was lost");
+        assert_eq!(
+            rows[0].message,
+            "stdinserver-dispatch refused identity=intruder"
+        );
+        pool.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // A refused connection waits for the flush before it exits, so a
+    // database the writer cannot get into must not hold it open for the
+    // whole SQLite busy timeout.
+    #[tokio::test]
+    async fn flush_gives_up_within_its_bound_when_the_writer_is_stuck() {
+        use tracing_subscriber::Layer as _;
+        let dir = temp_state_dir("stuck");
+        let pool = Arc::new(crate::state::open(&dir).await.unwrap());
+        let mut holder = pool.acquire().await.unwrap();
+        sqlx::query("BEGIN EXCLUSIVE")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let (events_tx, _) = tokio::sync::broadcast::channel(16);
+        let (layer, _writer) = SqliteLogLayer::with_writer(pool.clone(), events_tx);
+        let flush = layer.flusher();
+        let subscriber = Registry::default().with(layer.with_filter(SqliteLogLayer::filter()));
+        let guard = subscriber.set_default();
+
+        tracing::warn!("queued behind a held write lock");
+        let started = std::time::Instant::now();
+        assert!(!flush.flush(std::time::Duration::from_millis(200)).await);
+        let waited = started.elapsed();
+        assert!(
+            waited < std::time::Duration::from_secs(2),
+            "flush held on for {waited:?}"
+        );
+        drop(guard);
+
+        sqlx::query("ROLLBACK").execute(&mut *holder).await.unwrap();
+        drop(holder);
+        pool.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

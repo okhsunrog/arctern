@@ -47,6 +47,10 @@ mod stdinserver;
 
 const DEFAULT_STATE_DIR: &str = "/var/lib/arctern";
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a dispatch process waits on its way out for its events to
+/// reach `log_events`. Long enough for a refused probe to leave its row,
+/// short enough that a wedged database cannot hold the connection open.
+const DISPATCH_LOG_FLUSH_BOUND: Duration = Duration::from_secs(2);
 /// Servers and jobs stop together — see `orderly_shutdown` — so they
 /// share one stage: while it is current, either could be what is holding
 /// things up, and the message says so.
@@ -182,10 +186,14 @@ fn state_dir(config: &arctern_config::Config) -> PathBuf {
 /// (ANSI only on a terminal; under systemd or an SSH pipe it would land
 /// in a log), plus the SQLite layer when a pool is available. tarpc's
 /// per-RPC INFO lines are protocol noise, so they drop to WARN. Returns
-/// the broadcast the SQLite layer publishes events on.
+/// the broadcast the SQLite layer publishes events on, and a handle to
+/// flush that layer when there is one.
 fn init_tracing(
     pool: Option<Arc<SqlitePool>>,
-) -> tokio::sync::broadcast::Sender<arctern_api::LogEvent> {
+) -> (
+    tokio::sync::broadcast::Sender<arctern_api::LogEvent>,
+    Option<state::log_events::LogFlush>,
+) {
     use std::io::IsTerminal as _;
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,tarpc=warn"));
@@ -193,19 +201,24 @@ fn init_tracing(
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal());
     let (events_tx, _) = tokio::sync::broadcast::channel::<arctern_api::LogEvent>(256);
-    match pool {
+    let flush = match pool {
         Some(pool) => {
             let (sqlite_layer, _writer) =
                 state::log_events::SqliteLogLayer::with_writer(pool, events_tx.clone());
+            let flush = sqlite_layer.flusher();
             Registry::default()
                 .with(env_filter)
                 .with(fmt_layer)
                 .with(sqlite_layer.with_filter(state::log_events::SqliteLogLayer::filter()))
                 .init();
+            Some(flush)
         }
-        None => Registry::default().with(env_filter).with(fmt_layer).init(),
-    }
-    events_tx
+        None => {
+            Registry::default().with(env_filter).with(fmt_layer).init();
+            None
+        }
+    };
+    (events_tx, flush)
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -223,8 +236,15 @@ async fn run_stdinserver_dispatch(identity: String, config: PathBuf) -> eyre::Re
             None
         }
     };
-    init_tracing(pool.clone());
-    stdinserver::dispatch::run_with(&identity, cfg, pool).await
+    let (_, log_flush) = init_tracing(pool.clone());
+    let outcome = stdinserver::dispatch::run_with(&identity, cfg, pool).await;
+    if let Some(log_flush) = log_flush {
+        log_flush.flush(DISPATCH_LOG_FLUSH_BOUND).await;
+    }
+    match outcome? {
+        stdinserver::dispatch::Outcome::Done => Ok(()),
+        stdinserver::dispatch::Outcome::Refused => std::process::exit(1),
+    }
 }
 
 /// Resolve the socket path the daemon should bind to. Priority:
@@ -379,7 +399,7 @@ async fn run_daemon(
     );
     let admin_auth = auth::AdminAuth::load_or_create(&state_dir, pool.as_ref().clone())
         .map_err(|e| eyre::eyre!("load or create admin token in {}: {e}", state_dir.display()))?;
-    let events_tx = init_tracing(Some(pool.clone()));
+    let (events_tx, _) = init_tracing(Some(pool.clone()));
 
     let ctx = jobs::JobContext {
         zfs: zfs.clone(),

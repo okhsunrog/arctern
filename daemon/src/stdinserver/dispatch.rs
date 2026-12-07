@@ -51,6 +51,15 @@ pub enum DispatchError {
     MissingAuthInfo { identity: String },
 }
 
+/// How a dispatch that did not fail ended. A refusal exits non-zero, but
+/// the caller does the exit so it can first flush the event log: the
+/// refusal is the one event the receiver's operator most needs to see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Done,
+    Refused,
+}
+
 /// Entry used by main.rs once it has resolved config + opened the
 /// optional SQLite pool. Splitting this out keeps the subscriber setup
 /// (which needs the pool) and the dispatch logic in one process tree.
@@ -58,14 +67,14 @@ pub async fn run_with(
     identity: &str,
     config: Config,
     pool: Option<Arc<sqlx::SqlitePool>>,
-) -> eyre::Result<()> {
+) -> eyre::Result<Outcome> {
     let original = std::env::var("SSH_ORIGINAL_COMMAND").unwrap_or_default();
     let auth_info = ssh_auth_info();
     let action = match decide(identity, &original, auth_info.as_deref(), &config) {
         Ok(a) => a,
         Err(e) => {
             tracing::warn!(error = %e, identity, "stdinserver-dispatch refused");
-            std::process::exit(1);
+            return Ok(Outcome::Refused);
         }
     };
     let acl = lookup_identity(&config, identity)
@@ -86,7 +95,7 @@ pub async fn run_with(
             super::control::run(runner, config, acl, pool, recv_locks, stdin, stdout)
                 .await
                 .map_err(|e| eyre::eyre!("control channel: {e}"))?;
-            Ok(())
+            Ok(Outcome::Done)
         }
         DispatchAction::Recv { job } => {
             tracing::info!(identity, job, "stdinserver recv: opening channel");
@@ -95,7 +104,7 @@ pub async fn run_with(
             super::recv::run(runner, acl, pool, recv_locks, &job, stdin, stdout)
                 .await
                 .map_err(|e| eyre::eyre!("recv channel: {e}"))?;
-            Ok(())
+            Ok(Outcome::Done)
         }
         DispatchAction::Events => {
             tracing::info!(identity, "stdinserver events: opening stream");
@@ -103,11 +112,11 @@ pub async fn run_with(
             super::events::run(config, pool, stdout)
                 .await
                 .map_err(|e| eyre::eyre!("events channel: {e}"))?;
-            Ok(())
+            Ok(Outcome::Done)
         }
         DispatchAction::Unsupported { reason } => {
             tracing::warn!(identity, reason, "stdinserver-dispatch unsupported op");
-            Ok(())
+            Ok(Outcome::Done)
         }
     }
 }

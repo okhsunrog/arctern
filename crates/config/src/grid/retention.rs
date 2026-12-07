@@ -287,6 +287,24 @@ mod tests {
         assert_eq!(names(&entries, &destroy), vec!["newest"]);
     }
 
+    // Why the loader rejects a first bucket equal to the snapshot
+    // interval: a 15m job whose cycle ran one second faster than the
+    // last puts both snapshots in the 15m bucket, and the new one goes.
+    // Exactly 900s apart the older one ages out of the bucket in time.
+    #[test]
+    fn a_bucket_as_long_as_the_interval_eats_the_new_snapshot() {
+        let g = GridSpec::parse("4x15m").unwrap();
+
+        let early = vec![entry("previous", 0), entry("new", 899)];
+        let (keep, destroy) = g.fit(&early);
+        assert_eq!(names(&early, &keep), vec!["previous"]);
+        assert_eq!(names(&early, &destroy), vec!["new"]);
+
+        let on_time = vec![entry("previous", 0), entry("new", 900)];
+        let (_, destroy) = g.fit(&on_time);
+        assert!(destroy.is_empty());
+    }
+
     #[test]
     fn duration_arithmetic_uses_time_crate() {
         // sanity-check our use of time::Duration vs std::time::Duration

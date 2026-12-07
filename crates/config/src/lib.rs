@@ -567,21 +567,23 @@ fn validate_snap(idx: usize, s: &SnapJobConfig) -> Result<(), String> {
             ));
         }
         // The grid keeps the OLDEST snapshot of a bucket (zrepl semantics).
-        // When the first bucket is longer than the snapshot interval and
-        // not `keep=all`, every new snapshot lands in a bucket that already
-        // holds an older one and is destroyed on the spot: the job would
-        // create a snapshot every cycle and never retain the newest state.
-        // zrepl's documented idiom is a leading `1x<interval>(keep=all)`.
+        // When the first bucket is at least as long as the snapshot
+        // interval and not `keep=all`, a new snapshot lands in a bucket
+        // that already holds an older one and is destroyed on the spot.
+        // Equal counts too: `creation` is whole seconds and cycles
+        // jitter, so two snapshots routinely sit one second less than an
+        // interval apart. zrepl's documented idiom is a leading
+        // `1x<interval>(keep=all)`.
         if let KeepRule::Grid { grid, .. } = k
             && let Some(first) = grid.0.first()
             && first.keep_count != KeepCount::All
-            && first.length > s.snapshotting().interval
+            && first.length >= s.snapshotting().interval
         {
             return Err(format!(
-                "jobs[{idx}].pruning.keep[{ki}].grid: the first bucket ({}) is longer than \
-                 the snapshot interval ({}) and is not keep=all, so every new snapshot would be \
+                "jobs[{idx}].pruning.keep[{ki}].grid: the first bucket ({}) is not shorter than \
+                 the snapshot interval ({}) and is not keep=all, so a new snapshot would be \
                  destroyed as soon as it is taken; start the grid with \
-                 `1x{}(keep=all)` or a bucket no longer than the interval",
+                 `1x{}(keep=all)` or a bucket shorter than the interval",
                 humantime::format_duration(first.length),
                 humantime::format_duration(s.snapshotting().interval),
                 humantime::format_duration(first.length),
@@ -795,10 +797,11 @@ keep = [{{ type = "grid", grid = "{grid}", regex = "^x_" }}]
     }
 
     // The grid keeps the oldest snapshot per bucket, so a first bucket
-    // longer than the snapshot interval destroys every new snapshot the
-    // moment it is taken. zrepl's idiom is a leading keep=all bucket.
+    // that reaches back a full snapshot interval destroys new snapshots
+    // the moment they are taken. zrepl's idiom is a leading keep=all
+    // bucket.
     #[test]
-    fn a_first_bucket_longer_than_the_interval_needs_keep_all() {
+    fn a_first_bucket_not_shorter_than_the_interval_needs_keep_all() {
         let err = format!(
             "{}",
             parse(&snap_job_with_grid("15m", "24x1h | 14x1d")).unwrap_err()
@@ -806,8 +809,16 @@ keep = [{{ type = "grid", grid = "{grid}", regex = "^x_" }}]
         assert!(err.contains("keep=all"), "got: {err}");
         assert!(err.contains("1h"), "got: {err}");
 
+        // Equal is rejected as well: see
+        // `grid::retention::tests::a_bucket_as_long_as_the_interval_eats_the_new_snapshot`.
+        let err = format!(
+            "{}",
+            parse(&snap_job_with_grid("15m", "4x15m | 24x1h")).unwrap_err()
+        );
+        assert!(err.contains("1x15m(keep=all)"), "got: {err}");
+
         parse(&snap_job_with_grid("15m", "1x1h(keep=all) | 24x1h")).expect("keep=all lead");
-        parse(&snap_job_with_grid("15m", "4x15m | 24x1h")).expect("bucket equals interval");
+        parse(&snap_job_with_grid("15m", "4x15m(keep=all) | 24x1h")).expect("keep=all, equal");
         parse(&snap_job_with_grid("4h", "4x15m | 24x1h")).expect("bucket shorter than interval");
     }
 
@@ -1193,7 +1204,7 @@ prefix = "zrepl_"
 [defaults.snapshotting]
 interval = "15m"
 [defaults.pruning]
-grid = "4x15m | 24x1h"
+grid = "4x15m(keep=all) | 24x1h"
 
 [[jobs]]
 type = "snap"
@@ -1211,8 +1222,8 @@ path = "tank"
         // Default protect_non_prefixed = true → two rules.
         let keep = &snap.pruning().keep;
         assert_eq!(keep.len(), 2);
-        matches!(keep[0], KeepRule::Grid { .. });
-        matches!(keep[1], KeepRule::Regex { negate: true, .. });
+        assert!(matches!(keep[0], KeepRule::Grid { .. }));
+        assert!(matches!(keep[1], KeepRule::Regex { negate: true, .. }));
     }
 
     #[test]
@@ -1250,7 +1261,7 @@ prefix = "zrepl_"
 [defaults.snapshotting]
 interval = "15m"
 [defaults.pruning]
-grid = "4x15m"
+grid = "4x15m(keep=all)"
 protect_non_prefixed = false
 
 [[jobs]]
@@ -1274,7 +1285,7 @@ prefix = "zrepl_"
 [defaults.snapshotting]
 interval = "15m"
 [defaults.pruning]
-grid = "4x15m"
+grid = "4x15m(keep=all)"
 
 [[jobs]]
 type = "snap"
@@ -1301,7 +1312,7 @@ prefix = "zrepl_"
 [defaults.snapshotting]
 interval = "15m"
 [defaults.pruning]
-grid = "4x15m"
+grid = "4x15m(keep=all)"
 
 [[jobs]]
 type = "snap"
@@ -1327,7 +1338,7 @@ prefix = "zrepl_"
 [defaults.snapshotting]
 interval = "15m"
 [defaults.pruning]
-grid = "4x15m"
+grid = "4x15m(keep=all)"
 
 [[jobs]]
 type = "snap"

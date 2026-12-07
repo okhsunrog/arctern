@@ -30,9 +30,11 @@ interval = "15m"
 # leftwards into the past, so the first term is the finest-grained one.
 # Each bucket keeps its OLDEST snapshot (zrepl semantics): the survivor
 # ages into the next bucket instead of being displaced by a newer one.
-# Because of that, the first bucket must not be longer than the snapshot
-# interval unless it is `keep=all` — the loader rejects that shape.
-grid = "4x15m | 24x1h | 14x1d"
+# Because of that, the first bucket must be `keep=all` or shorter than
+# the snapshot interval — the loader rejects anything else, equal
+# included: two snapshots a second less than an interval apart share the
+# bucket, and the new one would be destroyed.
+grid = "4x15m(keep=all) | 24x1h | 14x1d"
 # `protect_non_prefixed = true` (the default) auto-appends a
 # `{ type: regex, regex: "^<prefix>.*", negate: true }` rule so
 # snapshots WITHOUT the prefix survive prune. This is the standard
@@ -90,7 +92,7 @@ filesystems = { "okdata/ROOT/default" = true }
 interval = "1d"
 [jobs.pruning]
 keep = [
-  { type = "grid", grid = "7x1d", regex = "^zrepl_.*" },
+  { type = "grid", grid = "1x1d(keep=all) | 6x1d", regex = "^zrepl_.*" },
   { type = "regex", regex = "^zrepl_.*", negate = true },
 ]
 
@@ -149,7 +151,7 @@ interval = "1h"
 filesystems = { "okdata/backups/laptop/" = true, "okdata/backups/laptop" = false }
 [jobs.pruning]
 keep = [
-  { type = "grid", grid = "1x1h | 24x1h | 14x1d | 8x1w", regex = "^zrepl_.*" },
+  { type = "grid", grid = "1x1h(keep=all) | 24x1h | 14x1d | 8x1w", regex = "^zrepl_.*" },
   { type = "regex", regex = "^zrepl_.*", negate = true },
 ]
 

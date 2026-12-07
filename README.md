@@ -118,7 +118,7 @@ SSH):
 
 - **Job types:** `snap` (periodic snapshots), `push` (replicate to peers),
   `prune` (receiver-side retention).
-- **Grid retention** (`4x15m | 24x1h | 14x1d`) with the zrepl idiom of
+- **Grid retention** (`4x15m(keep=all) | 24x1h | 14x1d`) with the zrepl idiom of
   protecting non-prefixed (manual) snapshots by default.
 - **Just the head, or the full history:** `replicate = "latest"` (default)
   sends one snapshot per push, the smallest delta, for a workstation that

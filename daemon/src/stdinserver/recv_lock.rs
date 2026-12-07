@@ -17,7 +17,17 @@ use sha2::{Digest, Sha256};
 pub enum RecvLockError {
     #[error("receive already active for {dataset}")]
     Busy { dataset: String },
-    #[error("open receive lock for {dataset}: {source}")]
+    #[error(
+        "cannot create the receive lock for {dataset} in {}: {source}; the receiving user must own its state_dir (see \"Root or a dedicated user?\" in docs/install.md)",
+        dir.display()
+    )]
+    LockDir {
+        dataset: String,
+        dir: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("flock receive lock for {dataset}: {source}")]
     Io {
         dataset: String,
         #[source]
@@ -38,10 +48,12 @@ impl RecvLocks {
     }
 
     pub fn acquire(&self, dataset: &str) -> Result<RecvLock, RecvLockError> {
-        fs::create_dir_all(&self.dir).map_err(|source| RecvLockError::Io {
+        let lock_dir_error = |source| RecvLockError::LockDir {
             dataset: dataset.to_string(),
+            dir: self.dir.clone(),
             source,
-        })?;
+        };
+        fs::create_dir_all(&self.dir).map_err(lock_dir_error)?;
         let digest = Sha256::digest(dataset.as_bytes());
         let path = self.dir.join(format!("{digest:x}.lock"));
         let file = OpenOptions::new()
@@ -51,10 +63,7 @@ impl RecvLocks {
             .mode(0o600)
             .custom_flags((OFlags::CLOEXEC | OFlags::NOFOLLOW).bits() as i32)
             .open(path)
-            .map_err(|source| RecvLockError::Io {
-                dataset: dataset.to_string(),
-                source,
-            })?;
+            .map_err(lock_dir_error)?;
         match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => Ok(RecvLock { file }),
             Err(rustix::io::Errno::WOULDBLOCK) => Err(RecvLockError::Busy {
@@ -106,6 +115,28 @@ mod tests {
         drop(first);
         locks.acquire("tank/backup/home").unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    // A receiving user that cannot write its state_dir got a bare
+    // "Permission denied" for every receive, with no hint of which
+    // directory or what to change.
+    #[test]
+    fn an_unusable_lock_dir_is_named_with_the_fix() {
+        let state_dir = test_dir("unusable");
+        // A file where the directory should be fails the same way for
+        // root as for anyone, unlike a permission bit.
+        fs::write(&state_dir, b"").unwrap();
+        let err = RecvLocks::new(&state_dir)
+            .acquire("tank/backup/home")
+            .unwrap_err();
+        let message = err.to_string();
+        let lock_dir = state_dir.join("recv-locks");
+        assert!(
+            message.contains(&lock_dir.display().to_string()),
+            "got: {message}"
+        );
+        assert!(message.contains("state_dir"), "got: {message}");
+        fs::remove_file(state_dir).unwrap();
     }
 
     #[test]

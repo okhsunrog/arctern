@@ -312,11 +312,36 @@ subtree:
 ```sh
 sudo useradd --system --create-home arctern-recv
 sudo zfs allow -u arctern-recv create,mount,receive,hold,release,destroy,mountpoint,canmount backup/mylaptop
+sudo install -d -o arctern-recv -g arctern-recv -m 0700 /var/lib/arctern-recv
 ```
 
 `mountpoint` and `canmount` are needed because the receive creates any
 missing ancestors of its target with both set (`mountpoint=none`,
 `canmount=off`) so they never mount.
+
+The dispatcher runs as that user, so it needs a `state_dir` it owns.
+Point the receiver's config at the directory created above instead of
+the root-owned `/var/lib/arctern` from 3b:
+
+```toml
+state_dir = "/var/lib/arctern-recv"
+```
+
+Two things live there:
+
+- `recv-locks/` — one lock file per target dataset, so two channels
+  can never receive into (or discard the partial receive of) the same
+  dataset at once. This is required: without a writable `state_dir`
+  every receive and every `discard_partial_recv` fails, and the error
+  names the directory.
+- `state.db` — the event log (refused connections included) and the
+  completed-transfer history. Without it replication still works, but
+  the receiver keeps no record; events go only to the SSH client's
+  stderr.
+
+If you also run the receiver's own daemon (3d), the two share
+`state.db`: the database files the daemon creates there must stay
+writable by this user, or the dispatcher loses its event log.
 
 The forced-command line then goes to
 `/home/arctern-recv/.ssh/authorized_keys`, and the sender's Host alias

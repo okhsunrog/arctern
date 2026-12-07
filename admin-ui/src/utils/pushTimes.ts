@@ -24,8 +24,11 @@ export function lastSync(job: JobStatus): number | null {
   return max
 }
 
-function targetDueAt(t: TargetStatus): number {
-  if (t.last_success == null || t.auto_interval_secs == null) return 0 // due immediately
+/** Unix seconds at which an auto target's next sync is due; 0 = now. */
+export function targetDueAt(t: TargetStatus): number {
+  if (t.next_auto_at != null) return t.next_auto_at
+  // A peer daemon behind the proxy may predate next_auto_at.
+  if (t.last_success == null || t.auto_interval_secs == null) return 0
   return t.last_success + t.auto_interval_secs
 }
 
@@ -33,6 +36,11 @@ export function nextSync(job: JobStatus): NextSync {
   const now = Math.floor(Date.now() / 1000)
   const auto = (asPushJob(job)?.targets ?? []).filter((t) => t.mode === 'auto')
   if (auto.length === 0) return { kind: 'manual' }
+  // The scheduler replicates to every due target it can reach, so one
+  // that can go now outranks whatever blocks the earliest-due target.
+  if (auto.some((t) => t.connected && t.route_auto && targetDueAt(t) <= now)) {
+    return { kind: 'due' }
+  }
   let best: TargetStatus | null = null
   let bestAt = Number.POSITIVE_INFINITY
   for (const t of auto) {

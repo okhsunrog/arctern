@@ -68,6 +68,62 @@ describe('nextSync', () => {
   it('has nothing to schedule when every target is manual', () => {
     expect(nextSync(job([target({ mode: 'manual' })])).kind).toBe('manual')
   })
+
+  // Without its own auto_interval a peer follows the job's interval,
+  // which the status did not carry, so the console called it due now.
+  it("follows the daemon's due time when the peer has no auto_interval", () => {
+    const j = job([
+      target({
+        auto_interval_secs: undefined,
+        last_success: now() - 300,
+        next_auto_at: now() + 55 * 60,
+      }),
+    ])
+    expect(nextSync(j).kind).toBe('at')
+    expect(formatSyncState(j)).toBe('in ~55m')
+  })
+
+  // An operator Stop anchors the schedule on the Stop time, not on the
+  // last success, so the target is not due for a whole cadence.
+  it('follows the daemon after an operator stop', () => {
+    const at = now() + HOUR - 60
+    const n = nextSync(
+      job([
+        target({
+          last_success: now() - 2 * HOUR,
+          last_attempt: now() - 60,
+          last_outcome: 'cancelled',
+          next_auto_at: at,
+        }),
+      ]),
+    )
+    expect(n).toEqual({ kind: 'at', at })
+  })
+
+  // A peer daemon reached through the proxy may be an older build.
+  it('falls back to last_success + auto_interval_secs without next_auto_at', () => {
+    const last = now() - 10
+    expect(nextSync(job([target({ last_success: last })]))).toEqual({ kind: 'at', at: last + HOUR })
+    expect(nextSync(job([target({ last_success: now() - 2 * HOUR })])).kind).toBe('due')
+  })
+
+  // The scheduler replicates to B; judging the job by the earliest-due
+  // target A reported the manual-only route instead.
+  it('is due when any target can sync now, whatever blocks the earliest one', () => {
+    const n = nextSync(
+      job([
+        target({
+          peer: 'a',
+          route: 'wg',
+          route_auto: false,
+          last_success: undefined,
+          next_auto_at: 0,
+        }),
+        target({ peer: 'b', last_success: now() - 2 * HOUR, next_auto_at: now() - HOUR }),
+      ]),
+    )
+    expect(n.kind).toBe('due')
+  })
 })
 
 describe('lastSync', () => {

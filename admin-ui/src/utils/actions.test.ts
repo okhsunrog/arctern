@@ -58,6 +58,23 @@ describe('wakeOutcome', () => {
     expect(out.title).toContain('Nothing due')
   })
 
+  it('does not promise a sync the daemon will not run yet', () => {
+    const out = wakeOutcome(
+      job({
+        targets: [
+          target({
+            auto_interval_secs: undefined,
+            last_success: now() - 300,
+            next_auto_at: now() + 55 * 60,
+          }),
+        ],
+      }),
+      'push_to_mira',
+    )
+    expect(out.tone).toBe('warning')
+    expect(out.title).toContain('Nothing due')
+  })
+
   it('confirms success when a target is actually due', () => {
     const out = wakeOutcome(
       job({ targets: [target({ last_success: now() - 2 * HOUR })] }),

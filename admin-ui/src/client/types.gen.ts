@@ -423,11 +423,21 @@ export type TargetStatus = {
      */
     manual_queued?: boolean;
     /**
-     * For auto mode: the configured `auto_interval` in seconds. The
-     * next auto sync is `last_success + auto_interval_secs` (or the
-     * next planner tick when unset/no history).
+     * The peer's own `auto_interval` in seconds, if configured. Unset,
+     * an auto target follows the job's `interval` instead. Use
+     * `next_auto_at` for when the next auto sync is due.
      */
     auto_interval_secs?: number | null;
+    /**
+     * For auto mode: Unix seconds at which the scheduler considers the
+     * next automatic sync due: the schedule anchor (last success, or
+     * the Stop time after an operator Stop) plus the cadence (the
+     * peer's `auto_interval`, else the job's `interval`, else 15
+     * minutes). `0`, due immediately, when there is no anchor.
+     * A due sync runs only while `connected` and `route_auto` both
+     * hold. Absent for manual-mode peers.
+     */
+    next_auto_at?: number | null;
     /**
      * Unix seconds of the last successful sync to this peer.
      */

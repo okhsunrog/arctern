@@ -280,19 +280,28 @@ pub struct TargetStatus {
     /// cycle that drains it starts.
     #[serde(default)]
     pub manual_queued: bool,
-    /// For auto mode: the configured `auto_interval` in seconds. The
-    /// next auto sync is `last_success + auto_interval_secs` (or the
-    /// next planner tick when unset/no history).
+    /// The peer's own `auto_interval` in seconds, if configured. Unset,
+    /// an auto target follows the job's `interval` instead. Use
+    /// `next_auto_at` for when the next auto sync is due.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_interval_secs: Option<u64>,
+    /// For auto mode: Unix seconds at which the scheduler considers the
+    /// next automatic sync due: the schedule anchor (last success, or
+    /// the Stop time after an operator Stop) plus the cadence (the
+    /// peer's `auto_interval`, else the job's `interval`, else 15
+    /// minutes). `0`, due immediately, when there is no anchor.
+    /// A due sync runs only while `connected` and `route_auto` both
+    /// hold. Absent for manual-mode peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_auto_at: Option<i64>,
     /// Unix seconds of the last successful sync to this peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_success: Option<i64>,
     /// Unix seconds of the most recent attempted sync, regardless of outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_attempt: Option<i64>,
-    /// Outcome of the most recent attempt: `ok`, `error`, `cancelled`
-    /// or `dry_run`.
+    /// Outcome of the most recent attempt: `ok`, `error`, `cancelled`,
+    /// `interrupted` or `dry_run`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_outcome: Option<RunStatus>,
     /// Human-readable context for the most recent non-successful attempt.

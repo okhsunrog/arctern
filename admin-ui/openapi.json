@@ -2246,8 +2246,16 @@
               "null"
             ],
             "format": "int64",
-            "description": "For auto mode: the configured `auto_interval` in seconds. The\nnext auto sync is `last_success + auto_interval_secs` (or the\nnext planner tick when unset/no history).",
+            "description": "The peer's own `auto_interval` in seconds, if configured. Unset,\nan auto target follows the job's `interval` instead. Use\n`next_auto_at` for when the next auto sync is due.",
             "minimum": 0
+          },
+          "next_auto_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "For auto mode: Unix seconds at which the scheduler considers the\nnext automatic sync due: the schedule anchor (last success, or\nthe Stop time after an operator Stop) plus the cadence (the\npeer's `auto_interval`, else the job's `interval`, else 15\nminutes). `0`, due immediately, when there is no anchor.\nA due sync runs only while `connected` and `route_auto` both\nhold. Absent for manual-mode peers."
           },
           "last_success": {
             "type": [
@@ -2272,7 +2280,7 @@
               },
               {
                 "$ref": "#/components/schemas/RunStatus",
-                "description": "Outcome of the most recent attempt: `ok`, `error`, `cancelled`\nor `dry_run`."
+                "description": "Outcome of the most recent attempt: `ok`, `error`, `cancelled`,\n`interrupted` or `dry_run`."
               }
             ]
           },

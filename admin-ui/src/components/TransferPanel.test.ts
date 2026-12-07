@@ -125,3 +125,27 @@ describe('TransferPanel send control', () => {
     expect(w.find('.tip').attributes('data-tip')).toMatch(/unreachable/i)
   })
 })
+
+describe('TransferPanel target line', () => {
+  // The panel kept its own copy of the arithmetic and showed "auto: every
+  // cycle" for a peer that follows the job's interval.
+  it("shows the daemon's due time for a peer without auto_interval", () => {
+    const now = Math.floor(Date.now() / 1000)
+    const w = mount(TransferPanel, {
+      props: {
+        job: job({
+          targets: [
+            target({
+              auto_interval_secs: undefined,
+              last_success: now - 300,
+              next_auto_at: now + 55 * 60,
+            }),
+            target({ peer: 'elsewhere' }),
+          ],
+        }),
+      },
+      global,
+    })
+    expect(w.text()).toContain('synced 5m ago · next auto in ~55m')
+  })
+})

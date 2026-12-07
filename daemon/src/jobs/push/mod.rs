@@ -480,6 +480,15 @@ impl PushJob {
         }
     }
 
+    /// Unix seconds at which an auto peer's next scheduled sync is due;
+    /// 0, due at once, when it has no anchor. The scheduler and the
+    /// status share this so the UI cannot drift from what runs.
+    fn auto_due_at(&self, name: &str, outcome: Option<&PeerOutcome>) -> i64 {
+        outcome
+            .and_then(Self::peer_schedule_anchor)
+            .map_or(0, |ts| ts.saturating_add(self.cadence_secs(name)))
+    }
+
     /// What a cut-short attempt is recorded as. `Cancelled` is reserved
     /// for an operator Stop, because it postpones the target by a whole
     /// cadence. Pause and shutdown fire the same cycle token, and
@@ -625,18 +634,18 @@ impl PushJob {
             if paused || self.peer_mode(name) != PeerMode::Auto {
                 continue;
             }
-            let (anchor, last_success) = {
+            let (due_at, last_success) = {
                 let outcomes = self.peer_outcomes.lock().unwrap();
                 let outcome = outcomes.get(name);
                 (
-                    outcome.and_then(Self::peer_schedule_anchor),
+                    self.auto_due_at(name, outcome),
                     outcome.and_then(|o| o.last_success),
                 )
             };
             let cadence = self.cadence_secs(name);
             let reason = match link {
                 Some((l, _route, true)) => {
-                    if anchor.is_none_or(|ts| now - ts >= cadence) {
+                    if due_at <= now {
                         selected.push((name.clone(), l, "auto"));
                     }
                     continue;
@@ -1087,10 +1096,7 @@ impl PushJob {
             if self.peer_mode(name) != PeerMode::Auto {
                 continue;
             }
-            let due_at = match outcomes.get(name).and_then(Self::peer_schedule_anchor) {
-                Some(ts) => ts + self.cadence_secs(name),
-                None => now,
-            };
+            let due_at = self.auto_due_at(name, outcomes.get(name));
             earliest = Some(earliest.map_or(due_at, |e| e.min(due_at)));
         }
         let nap = match earliest {
@@ -1188,9 +1194,10 @@ impl Job for PushJob {
                 let outcome = outcomes.get(name).cloned().unwrap_or_default();
                 let entry = self.peers.as_ref().and_then(|p| p.get(name));
                 let route = entry.as_ref().and_then(|e| e.active_route().cloned());
+                let mode = self.peer_mode(name);
                 TargetStatus {
                     peer: name.clone(),
-                    mode: match self.peer_mode(name) {
+                    mode: match mode {
                         PeerMode::Auto => arctern_api::PeerMode::Auto,
                         PeerMode::Manual => arctern_api::PeerMode::Manual,
                     },
@@ -1199,6 +1206,8 @@ impl Job for PushJob {
                     route_auto: route.as_ref().is_some_and(|r| r.auto),
                     manual_queued: queued.contains(name),
                     auto_interval_secs: self.peer_auto_interval(name).map(|d| d.as_secs()),
+                    next_auto_at: (mode == PeerMode::Auto)
+                        .then(|| self.auto_due_at(name, outcomes.get(name))),
                     last_success: outcome.last_success,
                     last_attempt: outcome.last_attempt,
                     last_outcome: outcome.outcome,
@@ -1486,6 +1495,53 @@ target = {{ root_fs = "backup/nova" }}
             BLOCKED_RETRY,
             "an interrupted transfer must be due at once"
         );
+    }
+
+    fn next_auto_at(job: &PushJob) -> Option<i64> {
+        push_status(job).targets[0].next_auto_at
+    }
+
+    // The UI recomputed the due time as last_success + auto_interval and
+    // called a peer without its own auto_interval "due now" every time.
+    #[test]
+    fn status_reports_when_the_scheduler_will_sync_next() {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+
+        let job = test_job_with_interval("1h");
+        assert_eq!(next_auto_at(&job), Some(0), "never synced is due at once");
+        record_success(&job, "mira", now - 300);
+        assert_eq!(next_auto_at(&job), Some(now - 300 + 3600));
+
+        let stopped = test_job_with_interval("1d");
+        record_cut_short(
+            &stopped,
+            "mira",
+            RunStatus::Cancelled,
+            now - 2 * 86_400,
+            now - 60,
+        );
+        assert_eq!(next_auto_at(&stopped), Some(now - 60 + 86_400));
+
+        let interrupted = test_job_with_interval("1d");
+        record_cut_short(
+            &interrupted,
+            "mira",
+            RunStatus::Interrupted,
+            now - 2 * 86_400,
+            now - 60,
+        );
+        assert_eq!(next_auto_at(&interrupted), Some(now - 86_400));
+
+        let manual = PeerConfig {
+            name: "mira".into(),
+            ssh_target: None,
+            routes: Vec::new(),
+            mode: PeerMode::Manual,
+            auto_interval: None,
+        };
+        let job = PushJob::new(test_config(&["mira"]), None, &[manual]).expect("job builds");
+        record_success(&job, "mira", now - 300);
+        assert_eq!(next_auto_at(&job), None);
     }
 
     #[test]

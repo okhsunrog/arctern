@@ -4,6 +4,7 @@ import type { TargetStatus } from '../client'
 import { isTransferring, sendControl } from '../utils/actions'
 import { formatAge, formatDuration } from '../utils/format'
 import type { PushJob } from '../utils/jobs'
+import { targetDueAt } from '../utils/pushTimes'
 import TransferSlot from './TransferSlot.vue'
 
 const props = defineProps<{
@@ -85,8 +86,7 @@ function targetLine(tg: TargetStatus): string {
   if (tg.manual_queued) return `${synced} · manual push queued`
   if (tg.mode !== 'auto') return synced
   if (tg.connected && !tg.route_auto) return `${synced} · route is manual-only`
-  if (!tg.auto_interval_secs || !tg.last_success) return `${synced} · auto: every cycle`
-  const due = tg.last_success + tg.auto_interval_secs - Math.floor(Date.now() / 1000)
+  const due = targetDueAt(tg) - Math.floor(Date.now() / 1000)
   return due <= 0 ? `${synced} · auto: due now` : `${synced} · next auto in ~${formatDuration(due)}`
 }
 

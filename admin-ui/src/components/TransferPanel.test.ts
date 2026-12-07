@@ -148,4 +148,20 @@ describe('TransferPanel target line', () => {
     })
     expect(w.text()).toContain('synced 5m ago · next auto in ~55m')
   })
+
+  it('says the auto schedule is paused instead of giving a due time', () => {
+    const now = Math.floor(Date.now() / 1000)
+    const w = mount(TransferPanel, {
+      props: {
+        job: job({
+          paused: true,
+          targets: [target({ last_success: now - 7200 }), target({ peer: 'elsewhere' })],
+        }),
+      },
+      global,
+    })
+    expect(w.text()).not.toContain('due now')
+    expect(w.text()).not.toContain('next auto')
+    expect(w.text()).toContain('synced 2h ago · auto schedule paused')
+  })
 })

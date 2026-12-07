@@ -41,6 +41,13 @@ export function wakeOutcome(job: JobStatus | undefined, name: string): ActionOut
 
   const next = nextSync(job)
   switch (next.kind) {
+    case 'paused':
+      return {
+        title: `${name} is paused`,
+        description:
+          'Scheduled syncs do not run while paused. Resume the job, or use "send now" to replicate to one target.',
+        tone: 'warning',
+      }
     case 'due':
       return { title: `${name} will replicate now`, tone: 'success' }
     case 'blocked':

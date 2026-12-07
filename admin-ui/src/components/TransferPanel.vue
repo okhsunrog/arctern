@@ -86,6 +86,7 @@ function targetLine(tg: TargetStatus): string {
   if (tg.manual_queued) return `${synced} · manual push queued`
   if (tg.mode !== 'auto') return synced
   if (tg.connected && !tg.route_auto) return `${synced} · route is manual-only`
+  if (props.job.paused) return `${synced} · auto schedule paused`
   const due = targetDueAt(tg) - Math.floor(Date.now() / 1000)
   return due <= 0 ? `${synced} · auto: due now` : `${synced} · next auto in ~${formatDuration(due)}`
 }

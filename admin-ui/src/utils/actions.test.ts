@@ -103,6 +103,29 @@ describe('wakeOutcome', () => {
   })
 })
 
+describe('wakeOutcome on a paused job', () => {
+  it('warns that a due target will not sync while paused', () => {
+    const out = wakeOutcome(
+      job({ paused: true, targets: [target({ last_success: now() - 2 * HOUR })] }),
+      'push_to_mira',
+    )
+    expect(out.tone).toBe('warning')
+    expect(out.title).toContain('paused')
+    expect(out.description).toMatch(/resume/i)
+    expect(out.description).toContain('send now')
+  })
+
+  // A queued manual push runs whether or not the job is paused.
+  it('still reports a queued manual push', () => {
+    const out = wakeOutcome(
+      job({ paused: true, targets: [target({ manual_queued: true })] }),
+      'push_to_mira',
+    )
+    expect(out.tone).toBe('success')
+    expect(out.title).toBe('push_to_mira will replicate to mira')
+  })
+})
+
 describe('pushOutcome', () => {
   it('promises seconds only when nothing is in flight', () => {
     expect(pushOutcome(job(), 'push_to_mira', 'mira').description).toContain('within seconds')

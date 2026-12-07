@@ -9,7 +9,7 @@ import { asPushJob } from './jobs'
 import { jobActivity } from './status'
 
 export interface NextSync {
-  kind: 'due' | 'at' | 'blocked' | 'manual'
+  kind: 'due' | 'at' | 'blocked' | 'manual' | 'paused'
   /** Unix seconds, for kind === 'at'. */
   at?: number
   /** Human reason, for kind === 'blocked'. */
@@ -34,8 +34,11 @@ export function targetDueAt(t: TargetStatus): number {
 
 export function nextSync(job: JobStatus): NextSync {
   const now = Math.floor(Date.now() / 1000)
-  const auto = (asPushJob(job)?.targets ?? []).filter((t) => t.mode === 'auto')
+  const push = asPushJob(job)
+  const auto = (push?.targets ?? []).filter((t) => t.mode === 'auto')
   if (auto.length === 0) return { kind: 'manual' }
+  // Pause stops scheduled replication only; manual pushes still run.
+  if (push?.paused) return { kind: 'paused' }
   // The scheduler replicates to every due target it can reach, so one
   // that can go now outranks whatever blocks the earliest-due target.
   if (auto.some((t) => t.connected && t.route_auto && targetDueAt(t) <= now)) {
@@ -86,6 +89,8 @@ export function formatNextSync(job: JobStatus): string {
       return n.reason ?? 'blocked'
     case 'manual':
       return 'on Send now'
+    case 'paused':
+      return 'paused until resumed'
   }
 }
 

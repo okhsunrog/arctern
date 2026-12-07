@@ -126,6 +126,28 @@ describe('nextSync', () => {
   })
 })
 
+describe('nextSync on a paused job', () => {
+  // The daemon skips every auto target while paused, so a due target
+  // will not sync until the job is resumed.
+  it('does not call a due target due now', () => {
+    const j = job([target({ last_success: now() - 2 * HOUR })])
+    j.paused = true
+    expect(nextSync(j).kind).toBe('paused')
+    expect(formatSyncState(j)).not.toContain('due now')
+    expect(formatSyncState(j)).toContain('paused')
+  })
+
+  it('keeps the Send now wording when every target is manual', () => {
+    const j = job([target({ mode: 'manual' })])
+    j.paused = true
+    expect(formatNextSync(j)).toBe('on Send now')
+  })
+
+  it('is unchanged for a job that is not paused', () => {
+    expect(formatSyncState(job([target({ last_success: now() - 2 * HOUR })]))).toBe('due now')
+  })
+})
+
 describe('lastSync', () => {
   it('takes the most recent success across targets', () => {
     const recent = now() - 5

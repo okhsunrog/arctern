@@ -230,12 +230,30 @@ fn zfs_error_code(e: &ZfsError) -> ErrorCode {
 /// the console cannot usefully render anyway.
 const MAX_PROXY_BODY: usize = 2 << 20;
 
-/// Endpoints that stream rather than answer. Matched exactly:
-/// `/api/v1/events/recent` is an ordinary JSON tail and the peer events
-/// bridge fetches it through the proxy.
-fn is_streaming_path(path: &str) -> bool {
-    let path = path.split('?').next().unwrap_or(path);
-    matches!(path, "/api/v1/events" | "/api/v1/jobs/stream")
+/// Endpoints that stream rather than answer. Matched exactly against a
+/// route from [`proxy_route`]: `/api/v1/events/recent` is an ordinary
+/// JSON tail and the peer events bridge fetches it through the proxy.
+fn is_streaming_path(route: &str) -> bool {
+    matches!(route, "/api/v1/events" | "/api/v1/jobs/stream")
+}
+
+/// The route the daemon's router will match for a proxied `path`.
+/// `arctern_client` builds the forwarded request with the `http` crate,
+/// which splits off the query and silently drops a fragment; parsing
+/// with the same crate here keeps the guards judging the route that is
+/// actually served. A fragment is refused rather than dropped: a request
+/// target never carries one, so it can only be an attempt to make the
+/// guard and the daemon read different paths.
+fn proxy_route(path: &str) -> Result<String, WireError> {
+    let bad =
+        |why: &str| WireError::new(ErrorCode::BadRequest, format!("proxy path {path:?} {why}"));
+    if path.contains('#') {
+        return Err(bad("must not contain a fragment"));
+    }
+    let uri: axum::http::Uri = path
+        .parse()
+        .map_err(|e| bad(&format!("is not a valid request target: {e}")))?;
+    Ok(uri.path().to_string())
 }
 
 async fn handle_proxy(
@@ -262,15 +280,16 @@ async fn handle_proxy(
             format!("proxy path must be under /api/v1/: {path:?}"),
         ));
     }
+    let route = proxy_route(path)?;
     // The proxy grants a client the API of THIS host, not of the hosts
     // this host can reach. `/api/v1/peers/{peer}/proxy/...` is itself a
     // forwarding route, so allowing it would let a client with
     // `control:proxy_read` read a third host's config under our identity
-    // — and with `control:proxy_admin`, mutate it. `/api/v1/peers` alone
-    // is refused for the same reason: it enumerates our peers, their ssh
-    // targets and their fingerprints. Matched without the query string:
-    // `/api/v1/peers?x` is the same endpoint to the daemon's router.
-    let route = path.split('?').next().unwrap_or(path);
+    // — and with `control:proxy_admin`, mutate it. The rest of the peer
+    // namespace (the list, the per-peer streams) is refused along with
+    // it as API about other hosts. That is scope, not secrecy: the peer
+    // names and ssh targets are in `GET /api/v1/config`, which this
+    // grant may read by design.
     if route == "/api/v1/peers" || route.starts_with("/api/v1/peers/") {
         return Err(WireError::new(
             ErrorCode::Unauthorized,
@@ -284,7 +303,7 @@ async fn handle_proxy(
     // dedicated peer job stream — which is what the console actually
     // uses; `/api/v1/events/recent` stays reachable because the events
     // bridge fetches its backlog through here.
-    if is_streaming_path(path) {
+    if is_streaming_path(&route) {
         return Err(WireError::new(
             ErrorCode::BadRequest,
             format!("{path:?} is a stream; the proxy carries request/response only"),
@@ -616,16 +635,48 @@ mod tests {
         }
     }
 
+    // The `http` crate drops everything from `#` when the client builds
+    // the forwarded request, so `/api/v1/events#` passed the guard as a
+    // different path and reached the daemon as the event stream (and
+    // `/api/v1/peers#x` as the peer list). A fragment is now refused
+    // before any route comparison.
+    #[tokio::test]
+    async fn proxy_refuses_a_fragment_on_every_guarded_route() {
+        let c = client(Arc::new(RecordingRunner::new()), acl(None));
+        for path in [
+            "/api/v1/peers#",
+            "/api/v1/peers#x",
+            "/api/v1/peers/elsewhere/proxy/api/v1/config#",
+            "/api/v1/peers/elsewhere/jobs/stream#x",
+            "/api/v1/events#",
+            "/api/v1/events#x",
+            "/api/v1/events?since=5#x",
+            "/api/v1/jobs/stream#",
+            "/api/v1/jobs/stream#x",
+        ] {
+            let e = c
+                .proxy(ctx(), "GET".into(), path.into(), None)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(e.code, ErrorCode::BadRequest, "path {path} was allowed");
+            assert!(e.message.contains("fragment"), "got: {}", e.message);
+        }
+    }
+
     // The events bridge fetches its backlog through the proxy, so the
     // JSON tail must stay reachable — matching by prefix would have
     // broken it.
     #[test]
     fn the_json_event_tail_is_not_a_stream() {
-        assert!(!is_streaming_path("/api/v1/events/recent"));
-        assert!(!is_streaming_path("/api/v1/events/recent?limit=100"));
-        assert!(is_streaming_path("/api/v1/events"));
+        let route = |p: &str| proxy_route(p).unwrap();
+        assert!(!is_streaming_path(&route("/api/v1/events/recent")));
+        assert!(!is_streaming_path(&route(
+            "/api/v1/events/recent?limit=100"
+        )));
+        assert!(is_streaming_path(&route("/api/v1/events")));
         // A query string does not smuggle a stream past the check.
-        assert!(is_streaming_path("/api/v1/events?since=5"));
+        assert!(is_streaming_path(&route("/api/v1/events?since=5")));
     }
 
     #[tokio::test]

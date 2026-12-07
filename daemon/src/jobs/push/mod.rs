@@ -94,6 +94,40 @@ pub enum CycleError {
         "auto target {peer:?} has no auto-eligible route and last successful sync is {hours}h old"
     )]
     AutoTargetStale { peer: String, hours: i64 },
+    #[error("auto target {peer:?} has never synced: {reason}")]
+    AutoTargetNeverSynced { peer: String, reason: BlockedReason },
+    /// Counting this attempt as a sync painted the target "synced" and
+    /// moved its schedule on although nothing had ever been replicated.
+    #[error("{}", nothing_to_replicate_message(.filesystems, .filter))]
+    NothingToReplicate { filesystems: usize, filter: String },
+}
+
+fn nothing_to_replicate_message(filesystems: &usize, filter: &str) -> String {
+    if *filesystems == 0 {
+        "nothing to replicate: the filesystem filter matches no dataset".to_string()
+    } else {
+        format!(
+            "nothing to replicate: none of the {filesystems} filesystem(s) has a snapshot \
+             matching {filter:?}; a snap job must create snapshots with the prefix this job \
+             filters on"
+        )
+    }
+}
+
+/// Why an auto target is not being replicated to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockedReason {
+    NotConnected,
+    ManualRoute,
+}
+
+impl std::fmt::Display for BlockedReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            BlockedReason::NotConnected => "peer not connected",
+            BlockedReason::ManualRoute => "the active route is manual-only",
+        })
+    }
 }
 
 impl CycleError {
@@ -106,6 +140,119 @@ impl CycleError {
                     ..
                 }
         )
+    }
+
+    fn blocked_peer(&self) -> Option<&str> {
+        match self {
+            CycleError::AutoTargetStale { peer, .. }
+            | CycleError::AutoTargetNeverSynced { peer, .. } => Some(peer),
+            _ => None,
+        }
+    }
+}
+
+/// The error for an auto target that is blocked this wake, if any. Age
+/// is measured from the real last success: the schedule anchor is the
+/// Stop time after an operator Stop, which made a long-stale target
+/// look fresh.
+fn blocked_target_error(
+    peer: &str,
+    reason: BlockedReason,
+    last_success: Option<i64>,
+    cadence: i64,
+    now: i64,
+) -> Option<CycleError> {
+    match last_success {
+        None => Some(CycleError::AutoTargetNeverSynced {
+            peer: peer.to_string(),
+            reason,
+        }),
+        Some(ts) if now - ts > cadence.saturating_mul(3) => Some(CycleError::AutoTargetStale {
+            peer: peer.to_string(),
+            hours: (now - ts) / 3600,
+        }),
+        Some(_) => None,
+    }
+}
+
+/// The blocked auto targets an earlier cycle already recorded. Every
+/// failed reconnect attempt wakes the job, so recording the same
+/// blocked target each time wrote an error run about once a minute.
+#[derive(Default)]
+struct ReportedBlocked(Mutex<BTreeSet<String>>);
+
+impl ReportedBlocked {
+    /// Remember the targets blocked this wake, forgetting the others so
+    /// a later episode is reported again. True if any is newly blocked.
+    fn remember(&self, errors: &[CycleError]) -> bool {
+        let now: BTreeSet<String> = errors
+            .iter()
+            .filter_map(CycleError::blocked_peer)
+            .map(str::to_string)
+            .collect();
+        let mut reported = self.0.lock().unwrap();
+        let fresh = !now.is_subset(&reported);
+        *reported = now;
+        fresh
+    }
+}
+
+/// Whether a wake records no cycle: nothing was selected and every
+/// error is a blocked target an earlier cycle already recorded. The
+/// first wake of an episode still records one failed cycle, so the
+/// history shows when it began.
+fn is_idle_wake(nothing_selected: bool, newly_blocked: bool, errors: &[CycleError]) -> bool {
+    nothing_selected && !newly_blocked && errors.iter().all(|e| e.blocked_peer().is_some())
+}
+
+/// The verdict for a peer attempt in which no filesystem failed: if not
+/// one had a snapshot the job's filter accepts, nothing could have been
+/// sent. A cancelled attempt or one with errors is already explained.
+fn nothing_to_replicate(
+    considered: usize,
+    without_snapshots: usize,
+    cancelled: bool,
+    errors: &[CycleError],
+    filter: &str,
+) -> Option<CycleError> {
+    (!cancelled && errors.is_empty() && without_snapshots == considered).then(|| {
+        CycleError::NothingToReplicate {
+            filesystems: considered,
+            filter: filter.to_string(),
+        }
+    })
+}
+
+/// Latches the datasets that have no snapshot matching the job's filter
+/// while others do, so the warning is emitted on change instead of
+/// every cycle, as `UnmatchedFilters` does for filesystem filters.
+#[derive(Default)]
+struct UnsnapshottedDatasets(Mutex<Vec<String>>);
+
+impl UnsnapshottedDatasets {
+    fn take_change(&self, mut current: Vec<String>) -> Option<Vec<String>> {
+        current.sort();
+        let mut previous = self.0.lock().unwrap();
+        if *previous == current {
+            return None;
+        }
+        *previous = current.clone();
+        Some(current)
+    }
+
+    fn report(&self, job: &str, current: Vec<String>) {
+        let Some(current) = self.take_change(current) else {
+            return;
+        };
+        if current.is_empty() {
+            tracing::info!(job = %job, "every replicated filesystem has a matching snapshot again");
+        } else {
+            warn!(
+                job = %job,
+                filesystems = %current.join(", "),
+                "filesystems have no snapshot matching the job's snapshot filter; nothing is sent for them"
+            );
+        }
     }
 }
 
@@ -198,6 +345,8 @@ pub struct PushJob {
     status: Mutex<PeriodicStatus>,
     wakeup: Arc<tokio::sync::Notify>,
     unmatched: crate::jobs::UnmatchedFilters,
+    unsnapshotted: UnsnapshottedDatasets,
+    reported_blocked: ReportedBlocked,
     /// Shared peers state, maintained by the reconnect tasks. None in
     /// unit tests without a network.
     peers: Option<PeersState>,
@@ -238,6 +387,9 @@ enum CycleOutcome {
 enum StepOutcome {
     /// Receiver already holds the sender's head: nothing was sent.
     Done,
+    /// The dataset has no snapshot matching the job's filter, so there
+    /// is nothing it could send.
+    NoSnapshots,
     /// A stream landed; the receiver may still be behind, re-plan.
     Advanced,
     Failed {
@@ -276,6 +428,8 @@ impl PushJob {
             status: Mutex::new(PeriodicStatus::default()),
             wakeup: Arc::new(tokio::sync::Notify::new()),
             unmatched: crate::jobs::UnmatchedFilters::default(),
+            unsnapshotted: UnsnapshottedDatasets::default(),
+            reported_blocked: ReportedBlocked::default(),
             peers,
             transfers: Arc::new(Mutex::new(HashMap::new())),
             paused: AtomicBool::new(false),
@@ -442,7 +596,8 @@ impl PushJob {
     ///   cadence has elapsed since the last success. A peer without an
     ///   auto-eligible active route is skipped silently: route
     ///   reachability IS the locality policy. Once the last success is
-    ///   more than 3x the cadence old that becomes a visible error.
+    ///   more than 3x the cadence old that becomes a visible error, and
+    ///   so does a target that has never synced.
     ///
     /// A queued "send now" outranks pause, but only for the peer it
     /// names: the auto schedule stays suspended.
@@ -454,6 +609,7 @@ impl PushJob {
         let mut selected = Vec::new();
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let paused = self.paused.load(Ordering::Relaxed);
+        let history_loaded = self.outcomes_loaded.load(Ordering::Relaxed);
         for name in &self.config.targets {
             let link = self.link_for(name);
             if manual.contains(name) {
@@ -469,32 +625,37 @@ impl PushJob {
             if paused || self.peer_mode(name) != PeerMode::Auto {
                 continue;
             }
-            let last_success = self
-                .peer_outcomes
-                .lock()
-                .unwrap()
-                .get(name)
-                .and_then(Self::peer_schedule_anchor);
+            let (anchor, last_success) = {
+                let outcomes = self.peer_outcomes.lock().unwrap();
+                let outcome = outcomes.get(name);
+                (
+                    outcome.and_then(Self::peer_schedule_anchor),
+                    outcome.and_then(|o| o.last_success),
+                )
+            };
             let cadence = self.cadence_secs(name);
-            match link {
+            let reason = match link {
                 Some((l, _route, true)) => {
-                    let due = last_success.is_none_or(|ts| now - ts >= cadence);
-                    if due {
+                    if anchor.is_none_or(|ts| now - ts >= cadence) {
                         selected.push((name.clone(), l, "auto"));
                     }
+                    continue;
                 }
-                // Connected over a manual-only route, or not connected.
-                Some((_, _, false)) | None => {
-                    if let Some(ts) = last_success
-                        && now - ts > cadence.saturating_mul(3)
-                    {
-                        errors.push(CycleError::AutoTargetStale {
-                            peer: name.clone(),
-                            hours: (now - ts) / 3600,
-                        });
-                    }
-                }
+                Some((_, _, false)) => BlockedReason::ManualRoute,
+                None => BlockedReason::NotConnected,
+            };
+            // Until the history has loaded, a missing success means
+            // "unknown", not "never synced".
+            if last_success.is_none() && !history_loaded {
+                continue;
             }
+            errors.extend(blocked_target_error(
+                name,
+                reason,
+                last_success,
+                cadence,
+                now,
+            ));
         }
         selected
     }
@@ -582,6 +743,7 @@ impl PushJob {
         // Ancestors whose first full send failed this cycle: their
         // descendants are skipped, or they would leave that placeholder.
         let blocked = tokio::sync::Mutex::new(Vec::<String>::new());
+        let without_snapshots = tokio::sync::Mutex::new(Vec::<String>::new());
         let cycle_bytes = std::sync::atomic::AtomicU64::new(0);
         self.queued_filesystems
             .store(sender_paths.len(), Ordering::Relaxed);
@@ -592,6 +754,7 @@ impl PushJob {
                 |sender_path| {
                     let errs = &errs;
                     let blocked = &blocked;
+                    let without_snapshots = &without_snapshots;
                     let cycle_bytes = &cycle_bytes;
                     async move {
                         // Claimed here rather than on completion: what makes
@@ -615,15 +778,24 @@ impl PushJob {
                             errs.lock().await.push(e);
                             return;
                         }
-                        let (bytes, failed) = self
+                        let (bytes, outcome) = self
                             .replicate_one(ctx, cancel, peer_name, peer, sender_path)
                             .await;
                         cycle_bytes.fetch_add(bytes, Ordering::Relaxed);
-                        if let Some((error, target_absent)) = failed {
-                            if target_absent {
-                                blocked.lock().await.push(sender_path.to_string());
+                        match outcome {
+                            StepOutcome::Failed {
+                                error,
+                                target_absent,
+                            } => {
+                                if target_absent {
+                                    blocked.lock().await.push(sender_path.to_string());
+                                }
+                                errs.lock().await.push(error);
                             }
-                            errs.lock().await.push(error);
+                            StepOutcome::NoSnapshots => {
+                                without_snapshots.lock().await.push(sender_path.to_string());
+                            }
+                            StepOutcome::Done | StepOutcome::Advanced => {}
                         }
                     }
                 },
@@ -632,12 +804,35 @@ impl PushJob {
         }
         self.queued_filesystems.store(0, Ordering::Relaxed);
         errors.extend(errs.into_inner());
+        let without_snapshots = without_snapshots.into_inner();
+        let cancelled = cancel.is_cancelled();
+        match nothing_to_replicate(
+            sender_paths.len(),
+            without_snapshots.len(),
+            cancelled,
+            errors,
+            &self
+                .config
+                .snapshot_filter()
+                .as_regex_str()
+                .unwrap_or_default(),
+        ) {
+            Some(error) => {
+                warn!(error = %error);
+                errors.push(error);
+            }
+            // A cut-short attempt did not look at every filesystem.
+            None if !cancelled => self
+                .unsnapshotted
+                .report(&self.config.name, without_snapshots),
+            None => {}
+        }
         cycle_bytes.into_inner()
     }
 
     /// Replicate one filesystem to one peer until the receiver holds the
-    /// sender's head or a step fails. Returns bytes actually sent and at
-    /// most one error, with whether the target still does not exist.
+    /// sender's head or a step fails. Returns bytes actually sent and how
+    /// the last step ended; `Advanced` means it stopped early.
     ///
     /// A step moves the receiver by one plan: a resume finishes only the
     /// snapshot the token names, a full send lands one snapshot, and in
@@ -653,7 +848,7 @@ impl PushJob {
         peer_name: &str,
         peer: &Arc<PeerLink>,
         sender_path: &str,
-    ) -> (u64, Option<(CycleError, bool)>) {
+    ) -> (u64, StepOutcome) {
         const MAX_STEPS_PER_CYCLE: usize = 16;
         let mut total = 0u64;
         for step in 1.. {
@@ -661,16 +856,11 @@ impl PushJob {
                 .replicate_step(ctx, cancel, peer_name, peer, sender_path)
                 .await;
             total += bytes;
-            match outcome {
-                StepOutcome::Done => return (total, None),
-                StepOutcome::Failed {
-                    error,
-                    target_absent,
-                } => return (total, Some((error, target_absent))),
-                StepOutcome::Advanced => {}
-            }
-            if self.config.dry_run || cancel.is_cancelled() {
-                return (total, None);
+            if !matches!(outcome, StepOutcome::Advanced)
+                || self.config.dry_run
+                || cancel.is_cancelled()
+            {
+                return (total, outcome);
             }
             if step >= MAX_STEPS_PER_CYCLE {
                 warn!(
@@ -678,7 +868,7 @@ impl PushJob {
                     steps = step,
                     "push: still behind the sender's head after the per-cycle step limit; continuing next cycle"
                 );
-                return (total, None);
+                return (total, outcome);
             }
         }
         unreachable!("the step loop returns from inside");
@@ -760,6 +950,10 @@ impl PushJob {
             }
         }
         let kind = match &plan {
+            SnapshotPlan::Nothing if sender_snaps.is_empty() => {
+                tracing::info!(sender = %sender_path, "push: no snapshot matches the job's filter");
+                return (0, StepOutcome::NoSnapshots);
+            }
             SnapshotPlan::Nothing => {
                 tracing::info!(sender = %sender_path, "push: nothing to do");
                 return (0, StepOutcome::Done);
@@ -925,7 +1119,8 @@ impl PushJob {
         // A tick where nothing is due records no job_runs row: a 15m
         // cycle against a 1d auto_interval would otherwise write 96
         // no-op rows a day into the history.
-        if selected.is_empty() && errors.is_empty() {
+        let newly_blocked = self.reported_blocked.remember(&errors);
+        if is_idle_wake(selected.is_empty(), newly_blocked, &errors) {
             self.record_idle_tick(interval);
             return;
         }
@@ -1089,8 +1284,9 @@ impl Job for PushJob {
                 // A push cycle needs a connected peer: give the eager
                 // reconnect tasks a short grace so a daemon restart does
                 // not immediately record a "peer not connected" run. If
-                // nothing connects within the grace, run anyway; the
-                // error is accurate and visible.
+                // nothing connects within the grace, run anyway: a manual
+                // request, or an auto target that has never synced or is
+                // stale, then records why it could not replicate.
                 const CONNECT_GRACE: StdDuration = StdDuration::from_secs(30);
                 let deadline = tokio::time::Instant::now() + CONNECT_GRACE;
                 while !self.any_link() && tokio::time::Instant::now() < deadline {
@@ -1582,5 +1778,207 @@ target = { root_fs = "backup/nova" }
             classify_peer_attempt(false, false, &[]),
             (RunStatus::Ok, None)
         );
+    }
+
+    fn wake(job: &PushJob) -> (Vec<CycleError>, bool) {
+        let mut errors = Vec::new();
+        let selected = job.select_targets(&mut errors);
+        let newly_blocked = job.reported_blocked.remember(&errors);
+        let idle = is_idle_wake(selected.is_empty(), newly_blocked, &errors);
+        (errors, idle)
+    }
+
+    fn mark_history_loaded(job: &PushJob) {
+        job.outcomes_loaded.store(true, Ordering::Relaxed);
+    }
+
+    // Every failed reconnect attempt wakes the job, and each wake wrote
+    // another failed run for the same stale target: about one a minute
+    // for a laptop away from its receiver.
+    #[test]
+    fn a_stale_target_is_recorded_once_per_episode() {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let long_ago = now - 10 * 86_400;
+        let job = test_job(&["mira", "elsewhere"]);
+        record_success(&job, "mira", long_ago);
+        record_success(&job, "elsewhere", now);
+
+        let (errors, idle) = wake(&job);
+        assert!(!idle, "the first stale wake must be recorded: {errors:?}");
+        let (errors, idle) = wake(&job);
+        assert!(
+            idle,
+            "an already reported stale target recorded again: {errors:?}"
+        );
+
+        record_success(&job, "elsewhere", long_ago);
+        let (errors, idle) = wake(&job);
+        assert!(!idle, "a newly stale target was not recorded: {errors:?}");
+        assert!(wake(&job).1);
+
+        record_success(&job, "mira", now);
+        assert!(wake(&job).1);
+        record_success(&job, "mira", long_ago);
+        let (errors, idle) = wake(&job);
+        assert!(
+            !idle,
+            "a target stale again after recovering was not recorded: {errors:?}"
+        );
+    }
+
+    // A wake that also carries a failed manual request is a real cycle,
+    // whatever was reported before.
+    #[test]
+    fn a_reported_stale_target_does_not_hide_a_manual_failure() {
+        let job = test_job(&["mira"]);
+        record_success(&job, "mira", 0);
+        assert!(!wake(&job).1);
+
+        job.request_push("mira").expect("mira is a target");
+        let (errors, idle) = wake(&job);
+        assert!(!idle, "the manual failure was dropped: {errors:?}");
+    }
+
+    // After an operator Stop the schedule anchor is the Stop time, so a
+    // target whose last success was ten days old looked fresh and its
+    // staleness went unreported.
+    #[test]
+    fn staleness_is_measured_from_the_last_success() {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let job = test_job_with_interval("1h");
+        record_cut_short(
+            &job,
+            "mira",
+            RunStatus::Cancelled,
+            now - 10 * 86_400,
+            now - 60,
+        );
+
+        let mut errors = Vec::new();
+        job.select_targets(&mut errors);
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [CycleError::AutoTargetStale { hours: 240, .. }]
+            ),
+            "{errors:?}"
+        );
+    }
+
+    // A new job with a wrong `ssh_target` never connected and never
+    // showed an error, because staleness needs a prior success.
+    #[test]
+    fn a_never_synced_unreachable_auto_target_is_an_error() {
+        let job = test_job(&["mira"]);
+        mark_history_loaded(&job);
+        let mut errors = Vec::new();
+        job.select_targets(&mut errors);
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [CycleError::AutoTargetNeverSynced {
+                    reason: BlockedReason::NotConnected,
+                    ..
+                }]
+            ),
+            "{errors:?}"
+        );
+        assert_eq!(
+            errors[0].to_string(),
+            "auto target \"mira\" has never synced: peer not connected"
+        );
+        assert_eq!(
+            blocked_target_error("mira", BlockedReason::ManualRoute, None, 3600, 0)
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some("auto target \"mira\" has never synced: the active route is manual-only")
+        );
+
+        let manual = PeerConfig {
+            name: "mira".into(),
+            ssh_target: None,
+            routes: Vec::new(),
+            mode: PeerMode::Manual,
+            auto_interval: None,
+        };
+        let job = PushJob::new(test_config(&["mira"]), None, &[manual]).expect("job builds");
+        mark_history_loaded(&job);
+        let mut errors = Vec::new();
+        job.select_targets(&mut errors);
+        assert!(
+            errors.is_empty(),
+            "a manual-mode peer must stay silent: {errors:?}"
+        );
+    }
+
+    // A failed history load leaves no recorded success for anyone, which
+    // would read as "never synced", and the latch would then hide the
+    // real staleness once the load succeeds.
+    #[test]
+    fn an_unloaded_history_is_not_never_synced() {
+        let job = test_job(&["mira"]);
+        let mut errors = Vec::new();
+        job.select_targets(&mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    // With a snapshot prefix the snap job never creates, every
+    // filesystem planned "nothing to do" and the attempt was recorded
+    // as a successful sync that had replicated nothing.
+    #[test]
+    fn an_attempt_with_no_matching_snapshot_anywhere_fails() {
+        let err = nothing_to_replicate(3, 3, false, &[], "^arctern_")
+            .expect("no filesystem had a matching snapshot");
+        assert_eq!(
+            err.to_string(),
+            "nothing to replicate: none of the 3 filesystem(s) has a snapshot matching \
+             \"^arctern_\"; a snap job must create snapshots with the prefix this job filters on"
+        );
+        assert_eq!(
+            classify_peer_attempt(false, true, &[err]).0,
+            RunStatus::Error,
+            "a dry run with nothing to send must not pass either"
+        );
+
+        let err = nothing_to_replicate(0, 0, false, &[], "^arctern_")
+            .expect("the filesystem filter matched nothing");
+        assert_eq!(
+            err.to_string(),
+            "nothing to replicate: the filesystem filter matches no dataset"
+        );
+    }
+
+    #[test]
+    fn nothing_to_replicate_only_when_nothing_else_explains_it() {
+        assert!(
+            nothing_to_replicate(3, 1, false, &[], "^arctern_").is_none(),
+            "some filesystems had snapshots to send"
+        );
+        assert!(
+            nothing_to_replicate(3, 3, true, &[], "^arctern_").is_none(),
+            "a cancelled attempt is not a misconfiguration"
+        );
+        let other = [CycleError::AncestorFailed {
+            dataset: "tank/a/b".into(),
+            ancestor: "tank/a".into(),
+        }];
+        assert!(nothing_to_replicate(3, 2, false, &other, "^arctern_").is_none());
+        assert!(nothing_to_replicate(2, 2, false, &other, "^arctern_").is_none());
+    }
+
+    #[test]
+    fn datasets_without_snapshots_are_reported_once_and_on_recovery() {
+        let watch = UnsnapshottedDatasets::default();
+        assert_eq!(
+            watch.take_change(vec!["tank/b".into(), "tank/a".into()]),
+            Some(vec!["tank/a".to_string(), "tank/b".to_string()])
+        );
+        assert_eq!(
+            watch.take_change(vec!["tank/a".into(), "tank/b".into()]),
+            None,
+            "the same set in another completion order reported again"
+        );
+        assert_eq!(watch.take_change(Vec::new()), Some(Vec::new()));
+        assert_eq!(watch.take_change(Vec::new()), None);
     }
 }

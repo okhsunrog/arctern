@@ -134,6 +134,9 @@ struct PeerOutcome {
 /// steps, so no step got to report it. A clean dry run is `DryRun`, not
 /// `Ok`: `Ok` becomes `last_success_at`, which drives the auto schedule,
 /// and a plan-only cycle has replicated nothing.
+///
+/// Every cut reads as `Cancelled` here; what fired the token is the
+/// job's knowledge, and `PushJob::cut_short_as` narrows it.
 fn classify_peer_attempt(
     cancelled: bool,
     dry_run: bool,
@@ -209,6 +212,11 @@ pub struct PushJob {
     /// Cancellation token of the currently running cycle (child of the
     /// job's own token), so cancel/pause can abort mid-transfer.
     cycle_cancel: Mutex<Option<CancellationToken>>,
+    /// The running cycle was cut by an operator Stop. A pause or a
+    /// daemon shutdown fires the same token but leaves this clear, which
+    /// is how `cut_short_as` tells them apart. Written only while
+    /// holding `cycle_cancel`.
+    stop_requested: AtomicBool,
     /// Filesystems this cycle has not started yet. Cancelling is
     /// meaningful while any remain, even when every running slot has
     /// already handed off to `zfs recv`.
@@ -273,6 +281,7 @@ impl PushJob {
             paused: AtomicBool::new(false),
             manual_requests: Mutex::new(BTreeSet::new()),
             cycle_cancel: Mutex::new(None),
+            stop_requested: AtomicBool::new(false),
             queued_filesystems: AtomicUsize::new(0),
             peer_outcomes: Mutex::new(HashMap::new()),
             outcomes_loaded: AtomicBool::new(false),
@@ -303,14 +312,32 @@ impl PushJob {
             .as_secs() as i64
     }
 
-    /// A user-cancelled attempt suppresses an immediate automatic retry.
-    /// Treat the cancellation time as the cadence anchor while retaining
-    /// last_success as the actual recovery point for incremental planning.
+    /// An operator Stop suppresses the automatic retry for one cadence:
+    /// the stop time becomes the anchor, while last_success stays the
+    /// recovery point for incremental planning. Every other outcome,
+    /// `Interrupted` included, anchors on last_success, so a transfer
+    /// cut by a pause or a daemon shutdown is due again as soon as the
+    /// job runs.
     fn peer_schedule_anchor(outcome: &PeerOutcome) -> Option<i64> {
         if outcome.outcome == Some(RunStatus::Cancelled) {
             outcome.last_attempt
         } else {
             outcome.last_success
+        }
+    }
+
+    /// What a cut-short attempt is recorded as. `Cancelled` is reserved
+    /// for an operator Stop, because it postpones the target by a whole
+    /// cadence. Pause and shutdown fire the same cycle token, and
+    /// recording them as `Cancelled` too made `systemctl restart` in the
+    /// middle of a daily push skip that day's backup, and made Resume
+    /// wait a day instead of continuing the transfer.
+    fn cut_short_as(&self, status: RunStatus) -> RunStatus {
+        match status {
+            RunStatus::Cancelled if !self.stop_requested.load(Ordering::Relaxed) => {
+                RunStatus::Interrupted
+            }
+            other => other,
         }
     }
 
@@ -493,6 +520,7 @@ impl PushJob {
             let finished = OffsetDateTime::now_utc().unix_timestamp();
             let (status, message) =
                 classify_peer_attempt(cancel.is_cancelled(), self.config.dry_run, &peer_errors);
+            let status = self.cut_short_as(status);
             if let Some(pool) = ctx.state.as_ref() {
                 let _ = crate::state::push_syncs::record(
                     pool,
@@ -905,7 +933,11 @@ impl PushJob {
         // Child token: cancel/pause abort just this cycle, daemon
         // shutdown (the parent) still cancels everything.
         let cycle_token = cancel.child_token();
-        *self.cycle_cancel.lock().unwrap() = Some(cycle_token.clone());
+        {
+            let mut slot = self.cycle_cancel.lock().unwrap();
+            self.stop_requested.store(false, Ordering::Relaxed);
+            *slot = Some(cycle_token.clone());
+        }
         let started_at = OffsetDateTime::now_utc().unix_timestamp();
         let run_id = match ctx.state.as_ref() {
             Some(pool) => crate::state::job_runs::record_start(pool, job_name, started_at)
@@ -919,7 +951,7 @@ impl PushJob {
         let (status, message) = match &outcome {
             CycleOutcome::Ok if self.config.dry_run => (RunStatus::DryRun, None),
             CycleOutcome::Ok => (RunStatus::Ok, None),
-            CycleOutcome::Cancelled => (RunStatus::Cancelled, None),
+            CycleOutcome::Cancelled => (self.cut_short_as(RunStatus::Cancelled), None),
             CycleOutcome::Failed(errors) => (RunStatus::Error, Some(join_errors(errors))),
         };
         if let (Some(pool), Some(run_id)) = (ctx.state.as_ref(), run_id) {
@@ -1001,9 +1033,12 @@ impl Job for PushJob {
     }
 
     fn cancel_current(&self) -> ControlOutcome {
-        let token = self.cycle_cancel.lock().unwrap().clone();
-        match token {
+        // Held across the flag and the cancel so a cycle that starts in
+        // between cannot inherit this Stop.
+        let slot = self.cycle_cancel.lock().unwrap();
+        match slot.as_ref() {
             Some(token) if self.cancellable_now() => {
+                self.stop_requested.store(true, Ordering::Relaxed);
                 token.cancel();
                 ControlOutcome::Applied
             }
@@ -1210,6 +1245,83 @@ target = {{ root_fs = "backup/nova" }}
                 .any(|e| matches!(e, CycleError::AutoTargetStale { .. })),
             "paused job still evaluated its auto schedule: {errors:?}"
         );
+    }
+
+    fn record_cut_short(job: &PushJob, peer: &str, status: RunStatus, success: i64, cut: i64) {
+        let mut o = job.peer_outcomes.lock().unwrap();
+        let e = o.entry(peer.to_string()).or_default();
+        e.last_success = Some(success);
+        e.last_attempt = Some(cut);
+        e.outcome = Some(status);
+    }
+
+    // A daily push cut short a minute ago, last success two days back.
+    // Stopped by the operator it waits out the interval; interrupted by a
+    // pause or a daemon restart it is due immediately, so the retry
+    // floor is what bounds the sleep.
+    #[tokio::test]
+    async fn only_an_operator_stop_postpones_the_next_auto_sync() {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let day = StdDuration::from_secs(24 * 3600);
+
+        let stopped = test_job_with_interval("1d");
+        record_cut_short(
+            &stopped,
+            "mira",
+            RunStatus::Cancelled,
+            now - 2 * 86_400,
+            now - 60,
+        );
+        assert!(
+            stopped.next_wake(day) > StdDuration::from_secs(23 * 3600),
+            "a stopped transfer was rescheduled early"
+        );
+
+        let interrupted = test_job_with_interval("1d");
+        record_cut_short(
+            &interrupted,
+            "mira",
+            RunStatus::Interrupted,
+            now - 2 * 86_400,
+            now - 60,
+        );
+        assert_eq!(
+            interrupted.next_wake(day),
+            BLOCKED_RETRY,
+            "an interrupted transfer must be due at once"
+        );
+    }
+
+    #[test]
+    fn a_cut_short_cycle_is_cancelled_only_after_an_operator_stop() {
+        let stopped = test_job(&["mira"]);
+        *stopped.cycle_cancel.lock().unwrap() = Some(CancellationToken::new());
+        assert_eq!(stopped.cancel_current(), ControlOutcome::Applied);
+        assert_eq!(
+            stopped.cut_short_as(RunStatus::Cancelled),
+            RunStatus::Cancelled
+        );
+
+        // Pause fires the same token.
+        let paused = test_job(&["mira"]);
+        let token = CancellationToken::new();
+        *paused.cycle_cancel.lock().unwrap() = Some(token.clone());
+        paused.pause();
+        assert!(token.is_cancelled());
+        assert_eq!(
+            paused.cut_short_as(RunStatus::Cancelled),
+            RunStatus::Interrupted
+        );
+
+        // Daemon shutdown cancels the parent token and touches nothing
+        // on the job.
+        let shut_down = test_job(&["mira"]);
+        assert_eq!(
+            shut_down.cut_short_as(RunStatus::Cancelled),
+            RunStatus::Interrupted
+        );
+        assert_eq!(shut_down.cut_short_as(RunStatus::Ok), RunStatus::Ok);
+        assert_eq!(shut_down.cut_short_as(RunStatus::Error), RunStatus::Error);
     }
 
     fn transfer(peer: &str, phase: TransferPhase) -> TransferInfo {

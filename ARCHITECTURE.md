@@ -246,6 +246,12 @@ on the road over WireGuard" needs no network-detection config. A due-but-
 blocked target retries every 5 minutes; `interval` on the job is only an
 optional safety-net bound on the blind sleep (default 15m), not a poll rate.
 
+A transfer cut short keeps its partial receive state either way, but what cut
+it decides when it runs again. An operator Stop is recorded as `cancelled` and
+postpones the target's next automatic attempt by one cadence, counted from the
+stop. A pause or a daemon shutdown is recorded as `interrupted` and leaves the
+schedule alone, so the transfer is due again on Resume or at the next start.
+
 ## Holds and replication cursor
 
 The hold/bookmark choreography is the protection against the snap-job's prune

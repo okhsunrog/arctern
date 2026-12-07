@@ -113,14 +113,18 @@ wire_enum! {
         Error => "error",
         /// Only in `job_runs`: the cycle is still executing.
         Running => "running",
-        /// The operator stopped or paused the cycle, or the daemon shut
-        /// down. Not a failure.
+        /// The operator stopped the cycle. Not a failure, and an auto
+        /// target waits out its interval before the next scheduled
+        /// attempt.
         Cancelled => "cancelled",
         /// A push cycle in `dry_run` mode that completed without errors.
         /// Never counts as a sync.
         DryRun => "dry_run",
-        /// Only in `job_runs`: the daemon died between start and finish
-        /// and the row was reconciled at the next startup.
+        /// The cycle was cut short by something other than a Stop: a
+        /// pause, a daemon shutdown, or (in `job_runs`) a daemon that
+        /// died mid-cycle and had the row reconciled at the next
+        /// startup. Not a failure; the transfer is due again as soon as
+        /// the job runs.
         Interrupted => "interrupted",
     }
 }

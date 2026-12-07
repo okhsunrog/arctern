@@ -4,7 +4,9 @@
 //! - **Connect**: try routes in config (priority) order, first success
 //!   wins and becomes the active route. Every attempt is bounded by
 //!   `peer::CONNECT_TIMEOUT` so an unreachable LAN address away from
-//!   home fails in seconds.
+//!   home fails in seconds. An attempt succeeds only once the control
+//!   channel has answered, so a receiver that refuses it backs off like
+//!   an unreachable one.
 //! - **Park**: probe the live link every 15s with a cheap RPC; a probe
 //!   failure tears the entry down and re-enters connect with
 //!   exponential backoff (1s, 2s, 4s, ... capped at 60s). The probe is

@@ -18,7 +18,8 @@ pub mod control;
 pub mod reconnect;
 pub mod state;
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use arctern_transport::{
     ArcternControlClient, GuidsReply, ProxyReply, RecvHeader, Response, ResponseFrame,
@@ -84,8 +85,8 @@ pub const SERVER_ALIVE_INTERVAL: std::time::Duration = std::time::Duration::from
 /// Re-emit one line of a remote stdinserver's stderr at the severity
 /// the remote's own tracing-fmt layer assigned it (`<RFC3339>  LEVEL
 /// target: message`). Unparseable lines stay WARN — unexpected output
-/// (shell errors, panics) deserves attention.
-fn emit_remote_stderr(peer: &str, channel: &'static str, raw: &str) {
+/// (shell errors, panics) deserves attention. Returns the text logged.
+fn emit_remote_stderr(peer: &str, channel: &'static str, raw: &str) -> String {
     // First two whitespace-separated tokens (timestamp, level). Not
     // `splitn(_, char::is_whitespace)`: the remote fmt layer right-pads
     // the level ("Z  INFO"), and splitn would yield an empty token at
@@ -112,9 +113,22 @@ fn emit_remote_stderr(peer: &str, channel: &'static str, raw: &str) {
         "ERROR" => tracing::error!(peer = %peer, "{peer} {channel}: {msg}"),
         // Not a tracing-formatted line (shell error, panic) — keep it
         // whole and loud.
-        _ => tracing::warn!(peer = %peer, "{peer} {channel}: {line}"),
+        _ => {
+            tracing::warn!(peer = %peer, "{peer} {channel}: {line}");
+            return line;
+        }
     }
+    msg.to_string()
 }
+
+/// How many of the control process's last stderr lines a failed
+/// connect quotes. A refusal is one line; an eyre report from a bad
+/// config adds a location line or two.
+const STDERR_TAIL_LINES: usize = 3;
+
+/// How long a failed connect waits for the remote's stderr to reach
+/// EOF. Its explanation can land after the control channel's EOF.
+const STDERR_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Outbound link to one peer. Cheaply cloneable — handlers and the
 /// scheduler share the same Arc.
@@ -162,7 +176,9 @@ impl Drop for CancelOnDrop {
 
 impl PeerLink {
     /// Open a fresh SSH session to `ssh_target`, spawn the remote control
-    /// channel, hand its stdio to a `ControlClient`, return the link.
+    /// channel, hand its stdio to a `ControlClient`, and return the link
+    /// once the channel has answered one `log_cursor`. On failure the
+    /// session is closed and the error quotes the remote's last stderr.
     /// `identity` matches the receiver-side `[[allowed_clients]].identity`
     /// referenced by `command="arctern stdinserver-dispatch <id>"` in
     /// authorized_keys; `job` is the value passed to the receiver as
@@ -191,17 +207,42 @@ impl PeerLink {
             .ok_or_else(|| PeerError::Internal("control child has no stdout".into()))?;
         // Drain stderr to the daemon's tracing layer, preserving the
         // remote event's own severity.
-        if let Some(mut stderr) = child.stderr().take() {
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr_drain = child.stderr().take().map(|mut stderr| {
             let peer_name = name.clone();
+            let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
                 use tokio::io::AsyncBufReadExt;
                 let mut lines = BufReader::new(&mut stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    emit_remote_stderr(&peer_name, "stdinserver", &line);
+                    let msg = emit_remote_stderr(&peer_name, "stdinserver", &line);
+                    if msg.trim().is_empty() {
+                        continue;
+                    }
+                    let mut tail = tail.lock().unwrap();
+                    if tail.len() == STDERR_TAIL_LINES {
+                        tail.pop_front();
+                    }
+                    tail.push_back(msg);
                 }
+            })
+        });
+        let control = control::spawn(stdout, stdin);
+        if let Err(source) = control::handshake(&control).await {
+            if let Some(drain) = stderr_drain {
+                let _ = tokio::time::timeout(STDERR_GRACE, drain).await;
+            }
+            drop(control);
+            drop(child);
+            if let Ok(session) = Arc::try_unwrap(session) {
+                let _ = session.close().await;
+            }
+            let stderr_tail = std::mem::take(&mut *stderr_tail.lock().unwrap());
+            return Err(PeerError::ControlRefused {
+                source,
+                stderr_tail: stderr_tail.into(),
             });
         }
-        let control = control::spawn(stdout, stdin);
         let events_cancel = CancellationToken::new();
         let _cancel_guard = Arc::new(CancelOnDrop(events_cancel.clone()));
         Ok(PeerLink {
@@ -433,8 +474,21 @@ pub enum PeerError {
     Session(#[from] openssh::Error),
     #[error("control channel: {0}")]
     Control(#[from] RpcError),
+    #[error("control channel refused or died: {source}{}", receiver_said(.stderr_tail))]
+    ControlRefused {
+        source: RpcError,
+        stderr_tail: Vec<String>,
+    },
     #[error("internal: {0}")]
     Internal(String),
+}
+
+fn receiver_said(stderr_tail: &[String]) -> String {
+    if stderr_tail.is_empty() {
+        String::new()
+    } else {
+        format!("; receiver said: {}", stderr_tail.join(" | "))
+    }
 }
 
 #[cfg(test)]
@@ -483,6 +537,34 @@ mod tests {
         assert_eq!(levels[0], tracing::Level::INFO);
         // Unparseable line stays loud.
         assert_eq!(levels[1], tracing::Level::WARN);
+    }
+
+    // A refused control channel used to surface only as a later
+    // "probe: control channel closed"; the receiver's reason stayed in
+    // its stderr.
+    #[test]
+    fn control_refused_quotes_the_receiver() {
+        let err = super::PeerError::ControlRefused {
+            source: super::RpcError::ChannelClosed,
+            stderr_tail: vec![
+                "zsh:1: command not found: arctern".into(),
+                "stdinserver-dispatch refused error=identity \"nova\" not allowed".into(),
+            ],
+        };
+        assert_eq!(
+            err.to_string(),
+            "control channel refused or died: control channel closed; receiver said: \
+             zsh:1: command not found: arctern | \
+             stdinserver-dispatch refused error=identity \"nova\" not allowed"
+        );
+        let silent = super::PeerError::ControlRefused {
+            source: super::RpcError::Timeout,
+            stderr_tail: Vec::new(),
+        };
+        assert_eq!(
+            silent.to_string(),
+            "control channel refused or died: control request timed out"
+        );
     }
 
     #[test]

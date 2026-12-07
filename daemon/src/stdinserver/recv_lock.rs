@@ -56,7 +56,7 @@ impl RecvLocks {
                 source,
             })?;
         match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(RecvLock { _file: file }),
+            Ok(()) => Ok(RecvLock { file }),
             Err(rustix::io::Errno::WOULDBLOCK) => Err(RecvLockError::Busy {
                 dataset: dataset.to_string(),
             }),
@@ -70,7 +70,16 @@ impl RecvLocks {
 
 #[derive(Debug)]
 pub struct RecvLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for RecvLock {
+    // Closing the descriptor does not release the lock while a copy of
+    // it is open: a child forked by another thread holds one until it
+    // execs, and an acquire in that window saw the dataset as busy.
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.file, FlockOperation::Unlock);
+    }
 }
 
 #[cfg(test)]

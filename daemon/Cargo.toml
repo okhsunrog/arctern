@@ -23,7 +23,7 @@ futures-util = "0.3.32"
 getrandom = "0.3.4"
 memory-serve = "2.1.0"
 openssh = { version = "0.11.6", features = ["native-mux"] }
-zfskit = "0.2.1"
+zfskit = "0.3.1"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 sha2 = "0.10.9"

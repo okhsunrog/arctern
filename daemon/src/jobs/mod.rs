@@ -160,12 +160,23 @@ pub enum PruneError {
     ListSnapshots(#[source] ZfsError),
     #[error("keep-rule evaluation: {0}")]
     KeepRules(#[from] arctern_config::PruneError),
-    #[error("destroy {snapshot}: {source}")]
+    /// The first snapshot that could not be destroyed; `also_failed`
+    /// counts the others, each of which is logged as it happens.
+    #[error("destroy {snapshot}: {source}{}", and_more(.also_failed))]
     Destroy {
         snapshot: String,
         #[source]
         source: ZfsError,
+        also_failed: usize,
     },
+}
+
+fn and_more(also_failed: &usize) -> String {
+    match also_failed {
+        0 => String::new(),
+        1 => " (and 1 more snapshot failed)".to_string(),
+        n => format!(" (and {n} more snapshots failed)"),
+    }
 }
 
 /// One dataset's failure inside a snap or prune cycle. The cycle
@@ -219,6 +230,7 @@ impl CycleErrors {
 /// One prune pass over a single dataset: list snapshots with
 /// `creation`, evaluate the keep-rule chain against the bare tags,
 /// destroy the victims. Held and busy snapshots are skipped, not fatal.
+/// Any other destroy failure is reported once every victim was tried.
 pub(crate) async fn prune_dataset(
     zfs: &zfskit::Zfs,
     keep: &[arctern_config::KeepRule],
@@ -261,16 +273,20 @@ pub(crate) async fn prune_dataset(
         full_names.push(s.name.clone());
     }
     let destroy_idx = arctern_config::evaluate_keep_rules(keep, &entries)?;
+    // A victim that cannot be destroyed must not shield the ones after
+    // it: a snapshot with a dependent clone fails every cycle, and
+    // stopping there left the rest of the dataset unpruned for as long
+    // as the clone lived.
+    let mut first_failure: Option<(String, ZfsError)> = None;
+    let mut also_failed = 0usize;
     for i in destroy_idx {
         let target = &full_names[i];
         tracing::info!(snapshot = %target, "destroying snapshot");
-        let snapshot = zfs
-            .snapshot(target.clone())
-            .map_err(|e| PruneError::Destroy {
-                snapshot: target.clone(),
-                source: ZfsError::from(e),
-            })?;
-        match snapshot.destroy(&DestroyOptions::new()).await {
+        let destroyed = match zfs.snapshot(target.clone()) {
+            Ok(snapshot) => snapshot.destroy(&DestroyOptions::new()).await,
+            Err(e) => Err(ZfsError::from(e)),
+        };
+        match destroyed {
             Ok(()) => {}
             Err(ZfsError::SnapshotHeld { .. }) => {
                 tracing::warn!(snapshot = %target, "snapshot is held; skipping");
@@ -281,14 +297,23 @@ pub(crate) async fn prune_dataset(
                 tracing::warn!(snapshot = %target, "snapshot is busy (a send is using it); skipping");
             }
             Err(source) => {
-                return Err(PruneError::Destroy {
-                    snapshot: target.clone(),
-                    source,
-                });
+                tracing::warn!(snapshot = %target, error = %source, "destroying snapshot failed; continuing with the rest");
+                if first_failure.is_none() {
+                    first_failure = Some((target.clone(), source));
+                } else {
+                    also_failed += 1;
+                }
             }
         }
     }
-    Ok(())
+    match first_failure {
+        None => Ok(()),
+        Some((snapshot, source)) => Err(PruneError::Destroy {
+            snapshot,
+            source,
+            also_failed,
+        }),
+    }
 }
 
 /// Owned by the daemon's `AppState`; cloned (via `Arc`) into the HTTP
@@ -545,5 +570,151 @@ mod tests {
         let filters = [exact("tank/data/home")];
         let watch = UnmatchedFilters::default();
         assert_eq!(watch.take_change(&filters, &["tank/data/home"]), None);
+    }
+
+    /// Lists `tank/data@keep_1` plus three prunable `old_*` snapshots
+    /// and fails `zfs destroy` for the ones in `undestroyable` with the
+    /// given stderr.
+    struct PruneRunner {
+        undestroyable: Vec<(&'static str, &'static str)>,
+        destroyed: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn output(code: i32, stdout: String, stderr: &str) -> std::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.into_bytes(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for PruneRunner {
+        async fn run(
+            &self,
+            cmd: zfskit::runner::Cmd,
+        ) -> Result<std::process::Output, std::io::Error> {
+            let args: Vec<String> = cmd
+                .args_list()
+                .iter()
+                .map(|a| a.to_string_lossy().into())
+                .collect();
+            match args.first().map(String::as_str) {
+                Some("list") => {
+                    let datasets: Vec<String> = ["keep_1", "old_a", "old_b", "old_c"]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, tag)| {
+                            format!(
+                                r#""tank/data@{tag}":{{"name":"tank/data@{tag}","type":"SNAPSHOT","pool":"tank","createtxg":"{i}","properties":{{"creation":{{"value":"{}","source":{{"type":"NONE","data":"-"}}}}}}}}"#,
+                                1_700_000_000 + i
+                            )
+                        })
+                        .collect();
+                    Ok(output(
+                        0,
+                        format!(
+                            r#"{{"output_version":{{"command":"zfs list","vers_major":0,"vers_minor":1}},"datasets":{{{}}}}}"#,
+                            datasets.join(",")
+                        ),
+                        "",
+                    ))
+                }
+                Some("destroy") => {
+                    let target = args.last().expect("destroy names a snapshot");
+                    match self.undestroyable.iter().find(|(s, _)| s == target) {
+                        Some((_, stderr)) => Ok(output(1, String::new(), stderr)),
+                        None => {
+                            self.destroyed.lock().unwrap().push(target.clone());
+                            Ok(output(0, String::new(), ""))
+                        }
+                    }
+                }
+                other => panic!("unexpected zfs subcommand {other:?}"),
+            }
+        }
+    }
+
+    /// One prune pass; returns its result and what it destroyed.
+    async fn prune_with(
+        undestroyable: &[(&'static str, &'static str)],
+    ) -> (Result<(), PruneError>, Vec<String>) {
+        let destroyed = Arc::new(Mutex::new(Vec::new()));
+        let runner = PruneRunner {
+            undestroyable: undestroyable.to_vec(),
+            destroyed: destroyed.clone(),
+        };
+        let keep = [arctern_config::KeepRule::Regex {
+            regex: "^keep_".into(),
+            negate: false,
+        }];
+        let result = prune_dataset(&zfskit::Zfs::with_runner(runner), &keep, "tank/data").await;
+        let destroyed = destroyed.lock().unwrap().clone();
+        (result, destroyed)
+    }
+
+    const CLONED: &str = "cannot destroy 'tank/data@old_a': snapshot has dependent clones\n\
+                          use '-R' to destroy the following datasets:\ntank/restore\n";
+
+    // A snapshot someone cloned fails to destroy every cycle. Returning
+    // on it left every later victim in place, so the dataset stopped
+    // being pruned for as long as the clone existed.
+    #[tokio::test]
+    async fn a_snapshot_that_cannot_be_destroyed_does_not_shield_the_rest() {
+        let (result, destroyed) = prune_with(&[("tank/data@old_a", CLONED)]).await;
+        let err = result.unwrap_err();
+        assert_eq!(destroyed, vec!["tank/data@old_b", "tank/data@old_c"]);
+        let PruneError::Destroy {
+            snapshot,
+            also_failed,
+            ..
+        } = &err
+        else {
+            panic!("expected Destroy, got {err:?}");
+        };
+        assert_eq!(snapshot, "tank/data@old_a");
+        assert_eq!(*also_failed, 0);
+        assert!(!err.to_string().contains("more snapshot"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn every_destroy_failure_is_counted_in_the_error() {
+        let (result, destroyed) = prune_with(&[
+            ("tank/data@old_a", CLONED),
+            (
+                "tank/data@old_c",
+                "cannot destroy snapshot tank/data@old_c: I/O error\n",
+            ),
+        ])
+        .await;
+        let err = result.unwrap_err();
+        assert_eq!(destroyed, vec!["tank/data@old_b"]);
+        assert!(
+            err.to_string().contains("tank/data@old_a")
+                && err.to_string().contains("(and 1 more snapshot failed)"),
+            "got: {err}"
+        );
+    }
+
+    // What `zfs destroy` prints for a snapshot an in-flight `zfs send`
+    // is reading. zfskit before 0.3.1 did not recognise it as busy, so
+    // every prune during a long `-I` send reported an error.
+    #[tokio::test]
+    async fn a_busy_or_held_snapshot_is_skipped_without_an_error() {
+        let (result, destroyed) = prune_with(&[
+            (
+                "tank/data@old_a",
+                "cannot destroy snapshot tank/data@old_a: pool or dataset is busy\n",
+            ),
+            (
+                "tank/data@old_b",
+                "cannot destroy snapshot tank/data@old_b: it's being held. \
+                 Run 'zfs holds -r tank/data@old_b' to see holders.\n",
+            ),
+        ])
+        .await;
+        result.expect("skips are not errors");
+        assert_eq!(destroyed, vec!["tank/data@old_c"]);
     }
 }

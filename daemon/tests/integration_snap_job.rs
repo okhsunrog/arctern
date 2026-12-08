@@ -54,7 +54,7 @@ interval = "1s"
 prefix = "{prefix}"
 [[jobs.pruning.keep]]
 type = "grid"
-grid = "5x1s"
+grid = "5x1s(keep=all)"
 regex = "^{prefix}.*"
 "#
     );

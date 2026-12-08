@@ -404,7 +404,7 @@ root_fs = {receiver_root:?}
          mkdir -p {remote_home}/.ssh {state_dir}; \
          chmod 700 {remote_home}/.ssh; \
          printf '%s\n' {forced} > {auth_keys}; \
-         chown -R {remote_user}:{remote_user} {remote_home}/.ssh {state_dir}; \
+         chown -R {remote_user}: {remote_home}/.ssh {state_dir}; \
          chmod 600 {auth_keys}",
         remote_user = shell_quote(&remote_user),
         remote_home = shell_quote(&remote_home),
@@ -436,7 +436,10 @@ root_fs = {receiver_root:?}
 
     let target = ssh_target_from_env();
     let mut scan = Command::new("ssh-keyscan");
-    scan.args(["-p", &target.port.to_string(), &target.host]);
+    // QEMU's user-mode port forward listens on IPv4 only, and ssh-keyscan
+    // gives up when `localhost` resolves to ::1 first instead of falling
+    // back the way ssh does.
+    scan.args(["-4", "-p", &target.port.to_string(), &target.host]);
     let scan_output = run_local_command(scan);
     std::fs::write(&local_known_hosts, scan_output.stdout).expect("write known_hosts");
     let ssh_config_text = format!(
